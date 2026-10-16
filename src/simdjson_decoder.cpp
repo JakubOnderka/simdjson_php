@@ -25,7 +25,6 @@ extern "C" {
 #include "simdjson_compatibility.h"
 
 #define SIMDJSON_PHP_TRY(EXPR) { auto _err = (EXPR); if (UNEXPECTED(_err)) { return _err; } }
-#define SIMDJSON_PHP_CHECK_ERROR(EXPR) { auto _err = (EXPR).error(); if (UNEXPECTED(_err)) { return _err; } }
 
 #define SIMDJSON_DEPTH_CHECK_THRESHOLD 100000
 
@@ -456,6 +455,22 @@ static zend_always_inline void simdjson_hash_str_add_or_update(HashTable *ht, co
         HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(idx);
 	}
 }
+
+/* Dynamic counterpart for on-demand decoding, where the object size is unknown. */
+static zend_always_inline void simdjson_hash_str_add_or_update_dynamic(HashTable *ht, const char *str, size_t len, zval *pData, simdjson_php_parser *parser) {
+    zend_ulong h = zend_inline_hash_func(str, len);
+    Bucket *p = simdjson_hash_str_find_bucket(ht, str, len, h);
+    if (UNEXPECTED(p)) {
+        zval *data = &p->val;
+        zval_ptr_dtor(data);
+        ZVAL_COPY_VALUE(data, pData);
+        return;
+    }
+
+    zend_string *key = simdjson_dedup_key(parser, str, len, h);
+    zend_hash_update(ht, key, pData);
+    zend_string_release_ex(key, 0);
+}
 #endif // PHP_VERSION_ID >= 80200
 
 static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const char *buf, size_t len, zval *value, simdjson_php_parser *parser) {
@@ -517,6 +532,35 @@ static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const c
     zend_hash_update(ht, key, value);
     zend_string_release_ex(key, 0);
 #endif // PHP_VERSION_ID >= 80300
+}
+
+static zend_always_inline void simdjson_add_key_to_symtable_dynamic(HashTable *ht, const char *buf, size_t len, zval *value, simdjson_php_parser *parser) {
+#if PHP_VERSION_ID >= 80200
+    zend_ulong idx;
+    if (UNEXPECTED(ZEND_HANDLE_NUMERIC_STR(buf, len, idx))) {
+        zend_hash_index_update(ht, idx, value);
+    } else if (UNEXPECTED(len <= 1)) {
+        zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)buf[0]) : ZSTR_EMPTY_ALLOC();
+        zend_hash_update(ht, key, value);
+    } else {
+        simdjson_hash_str_add_or_update_dynamic(ht, buf, len, value, parser);
+    }
+#else
+    simdjson_add_key_to_symtable(ht, buf, len, value, parser);
+#endif
+}
+
+static zend_always_inline void simdjson_add_key_to_object_dynamic(HashTable *ht, const char *str, size_t len, zval *value, simdjson_php_parser *parser) {
+#if PHP_VERSION_ID >= 80200
+    if (UNEXPECTED(len <= 1)) {
+        zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)str[0]) : ZSTR_EMPTY_ALLOC();
+        zend_hash_update(ht, key, value);
+    } else {
+        simdjson_hash_str_add_or_update_dynamic(ht, str, len, value, parser);
+    }
+#else
+    simdjson_add_key_to_object(ht, str, len, value, parser);
+#endif
 }
 
 static zend_always_inline void simdjson_set_zval_to_int64(zval *zv, int64_t value) {
@@ -937,4 +981,397 @@ PHP_SIMDJSON_API simdjson_php_error_code php_simdjson_key_count(simdjson_php_par
 
     ZVAL_LONG(return_value, key_count);
     return simdjson::SUCCESS;
+}
+
+/*
+ * Support code for simdjson_decode_iterate() / SimdJsonDecodeIterator, which lazily decode a
+ * string containing one or more concatenated JSON documents (e.g. NDJSON / JSON Lines), using
+ * simdjson's on-demand parser::iterate_many() API to parse one document at a time.
+ */
+
+// Recursively converts an on-demand JSON value (i.e. anything nested inside a document) into a zval.
+static simdjson_php_error_code
+simdjson_ondemand_create_value(simdjson_php_parser *parser, simdjson::ondemand::value element, zval *return_value, bool associative, size_t max_depth, size_t nonempty_depth) {
+    // Depth is enforced exactly like simdjson_decode, which delegates the limit to simdjson's stage 2:
+    // a level is opened only when the parser descends into a NON-EMPTY container, so empty containers
+    // add no level (a documented simdjson_decode quirk). nonempty_depth is the count of non-empty
+    // containers open above this element; the check runs when this element opens a non-empty container.
+
+    simdjson::ondemand::json_type type;
+    SIMDJSON_PHP_TRY(element.type().get(type));
+
+    switch (type) {
+        case simdjson::ondemand::json_type::string: {
+            std::string_view value;
+            SIMDJSON_PHP_TRY(element.get_string().get(value));
+            simdjson_set_zval_to_string(return_value, value.data(), value.size());
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::number: {
+            simdjson::ondemand::number number;
+            SIMDJSON_PHP_TRY(element.get_number().get(number));
+            if (number.is_int64()) {
+                simdjson_set_zval_to_int64(return_value, number.get_int64());
+            } else if (number.is_uint64()) {
+                /* UINT64 is used for positive values exceeding INT64_MAX */
+                ZVAL_DOUBLE(return_value, (double) number.get_uint64());
+            } else {
+                ZVAL_DOUBLE(return_value, number.get_double());
+            }
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::boolean: {
+            bool value;
+            SIMDJSON_PHP_TRY(element.get_bool().get(value));
+            ZVAL_BOOL(return_value, value);
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::null: {
+            // type() only inspects the first byte, so a token like "nul"/"nope" is reported as null
+            // without being validated; is_null() parses the whole "null" literal and returns its error.
+            bool is_null;
+            SIMDJSON_PHP_TRY(element.is_null().get(is_null));
+            ZVAL_NULL(return_value);
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::array: {
+            simdjson::ondemand::array array;
+            SIMDJSON_PHP_TRY(element.get_array().get(array));
+            array_init(return_value);
+            HashTable *ht = Z_ARRVAL_P(return_value);
+            // Opening a non-empty array takes one level; an empty array (loop never runs) takes none.
+            size_t child_nonempty_depth = nonempty_depth + 1;
+            bool depth_checked = false;
+            for (auto child : array) {
+                if (UNEXPECTED(!depth_checked)) {
+                    depth_checked = true;
+                    if (UNEXPECTED(child_nonempty_depth >= max_depth)) {
+                        zval_ptr_dtor(return_value);
+                        ZVAL_NULL(return_value);
+                        return simdjson::DEPTH_ERROR;
+                    }
+                }
+                // Extract the child explicitly and, on error, destroy the array we just allocated in
+                // return_value before returning: the on-demand iterator can yield an error element at
+                // any point, and returning early without cleanup would leak the partially-built array.
+                simdjson::ondemand::value child_value;
+                simdjson_php_error_code child_error = (simdjson_php_error_code) child.get(child_value);
+                if (UNEXPECTED(child_error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return child_error;
+                }
+                zval value;
+                simdjson_php_error_code error = simdjson_ondemand_create_value(parser, child_value, &value, associative, max_depth, child_nonempty_depth);
+                if (UNEXPECTED(error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return error;
+                }
+                zend_hash_next_index_insert_new(ht, &value);
+            }
+            if (ht->nNumUsed == 0) {
+                zval_ptr_dtor(return_value);
+                ZVAL_EMPTY_ARRAY(return_value);
+            }
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::object: {
+            simdjson::ondemand::object object;
+            SIMDJSON_PHP_TRY(element.get_object().get(object));
+            HashTable *ht = associative ? simdjson_init_mixed_array(return_value, 0) : simdjson_init_object(return_value, 0);
+            // Opening a non-empty object takes one level; an empty object (loop never runs) takes none.
+            size_t child_nonempty_depth = nonempty_depth + 1;
+            bool depth_checked = false;
+
+            for (auto field_result : object) {
+                if (UNEXPECTED(!depth_checked)) {
+                    depth_checked = true;
+                    if (UNEXPECTED(child_nonempty_depth >= max_depth)) {
+                        zval_ptr_dtor(return_value);
+                        ZVAL_NULL(return_value);
+                        return simdjson::DEPTH_ERROR;
+                    }
+                }
+                // Extract the field explicitly and, on error, destroy the object we allocated in
+                // return_value before returning: the on-demand iterator can yield an error field at
+                // any point, and returning early without cleanup would leak the partially-built object.
+                auto field_result_copy = field_result;
+                simdjson_php_error_code field_error = (simdjson_php_error_code) field_result_copy.error();
+                if (UNEXPECTED(field_error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return field_error;
+                }
+                simdjson::ondemand::field field = field_result_copy.value_unsafe();
+                std::string_view key;
+                simdjson_php_error_code key_error = (simdjson_php_error_code) field.unescaped_key().get(key);
+                if (UNEXPECTED(key_error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return key_error;
+                }
+
+                if (!associative && UNEXPECTED(key.size() > 0 && key.data()[0] == '\0')) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return SIMDJSON_PHP_ERR_INVALID_PHP_PROPERTY;
+                }
+
+                zval value;
+                simdjson_php_error_code error = simdjson_ondemand_create_value(parser, field.value(), &value, associative, max_depth, child_nonempty_depth);
+                if (UNEXPECTED(error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return error;
+                }
+
+                if (!associative && ht == NULL) {
+                    ht = zend_std_get_properties(Z_OBJ_P(return_value));
+                }
+                if (associative) {
+                    simdjson_add_key_to_symtable_dynamic(ht, key.data(), key.size(), &value, parser);
+                } else {
+                    simdjson_add_key_to_object_dynamic(ht, key.data(), key.size(), &value, parser);
+                }
+            }
+            if (associative && ht->nNumUsed == 0) {
+                zval_ptr_dtor(return_value);
+                ZVAL_EMPTY_ARRAY(return_value);
+            }
+            return simdjson::SUCCESS;
+        }
+        default:
+            // type() reports json_type::unknown as a successful result for unrecognized tokens
+            // (e.g. "xyz"), so this is reachable malformed input, not an impossible state: surface a
+            // parse error instead of falling into the unreachable default (undefined behavior).
+            return simdjson::TAPE_ERROR;
+    }
+}
+
+// Converts the root value of an on-demand document (from a document_stream) into a zval.
+static simdjson_php_error_code
+simdjson_ondemand_create_document(simdjson_php_parser *parser, simdjson::ondemand::document_reference doc, zval *return_value, bool associative, size_t max_depth) {
+    simdjson::ondemand::json_type type;
+    SIMDJSON_PHP_TRY(doc.type().get(type));
+
+    switch (type) {
+        case simdjson::ondemand::json_type::string: {
+            std::string_view value;
+            SIMDJSON_PHP_TRY(doc.get_string().get(value));
+            simdjson_set_zval_to_string(return_value, value.data(), value.size());
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::number: {
+            simdjson::ondemand::number number;
+            SIMDJSON_PHP_TRY(doc.get_number().get(number));
+            if (number.is_int64()) {
+                simdjson_set_zval_to_int64(return_value, number.get_int64());
+            } else if (number.is_uint64()) {
+                ZVAL_DOUBLE(return_value, (double) number.get_uint64());
+            } else {
+                ZVAL_DOUBLE(return_value, number.get_double());
+            }
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::boolean: {
+            bool value;
+            SIMDJSON_PHP_TRY(doc.get_bool().get(value));
+            ZVAL_BOOL(return_value, value);
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::null: {
+            // Validate the literal: type() classifies any 'n'-prefixed root token as null, so
+            // "nul"/"nope" would otherwise decode to null; is_null() rejects them (see create_value).
+            bool is_null;
+            SIMDJSON_PHP_TRY(doc.is_null().get(is_null));
+            ZVAL_NULL(return_value);
+            return simdjson::SUCCESS;
+        }
+        case simdjson::ondemand::json_type::array:
+        case simdjson::ondemand::json_type::object: {
+            simdjson::ondemand::value value;
+            SIMDJSON_PHP_TRY(doc.get_value().get(value));
+            return simdjson_ondemand_create_value(parser, value, return_value, associative, max_depth, 0);
+        }
+        default:
+            // See simdjson_ondemand_create_value: type() can return json_type::unknown for a
+            // malformed root token; report a parse error instead of asserting this is unreachable.
+            return simdjson::TAPE_ERROR;
+    }
+}
+
+struct simdjson_decode_iterator_state {
+    simdjson_php_parser *parser;
+    simdjson::padded_string buffer;
+    // Set (with an extra reference held) when the buffer is reused directly from the
+    // zend_string instead of being copied into `buffer`; kept alive for the whole
+    // lifetime of the iterator since the stream reads from it lazily on each advance().
+    zend_string *json;
+    simdjson::ondemand::document_stream stream;
+    simdjson::ondemand::document_stream::iterator it;
+    bool associative;
+    size_t depth;
+    zend_long index;
+    bool finished;
+};
+
+simdjson_decode_iterator_state *
+simdjson_decode_iterator_create(const zend_string *json, bool associative, size_t depth, size_t batch_size, simdjson_php_error_code *error) {
+    *error = simdjson::SUCCESS;
+
+    if (batch_size == 0) {
+        // Same default simdjson itself uses for parser::iterate_many(). Note that batch_size
+        // must be strictly larger than the largest individual document in the input; documents
+        // bigger than this default require the caller to pass an explicit, larger $batch_size.
+        batch_size = simdjson::ondemand::DEFAULT_BATCH_SIZE;
+    }
+
+    simdjson_decode_iterator_state *state = new simdjson_decode_iterator_state();
+    state->parser = php_simdjson_create_parser();
+    state->json = NULL;
+    state->associative = associative;
+    state->depth = depth;
+    state->index = -1;
+    state->finished = false;
+
+    // Same heuristic used by simdjson_padded_string_view(): reuse the zend_string's own
+    // buffer directly (avoiding a copy of potentially the whole input) when there is enough
+    // spare capacity after it for simdjson's required padding; otherwise fall back to a copy.
+    // Since the stream reads from the buffer lazily on each advance(), an extra reference to
+    // the zend_string must be kept alive for as long as the iterator itself.
+    simdjson::padded_string_view view;
+    if (UNEXPECTED(simdjson_realloc_needed(json))) {
+        state->buffer = simdjson::padded_string(ZSTR_VAL(json), ZSTR_LEN(json));
+        // padded_string's constructor never throws: when the copy cannot be allocated it silently
+        // leaves a null buffer (data() == nullptr) and a zero length. Converting that to a
+        // padded_string_view still yields a "valid" view, so iterate_many() below would treat a
+        // non-empty $json as empty input and the iterator would yield zero documents without ever
+        // raising an error. Detect the failed copy and report it instead. allocate_padded_buffer()
+        // succeeds even for a zero-length copy, so a null buffer here can only mean out-of-memory.
+        if (UNEXPECTED(state->buffer.data() == nullptr)) {
+            *error = simdjson::MEMALLOC;
+            php_simdjson_free_parser(state->parser);
+            delete state;
+            return NULL;
+        }
+        view = state->buffer;
+    } else {
+        zend_string *json_mut = const_cast<zend_string *>(json);
+        GC_ADDREF(json_mut);
+        state->json = json_mut;
+        view = simdjson::padded_string_view(ZSTR_VAL(json), ZSTR_LEN(json), ZSTR_LEN(json) + simdjson::SIMDJSON_PADDING);
+    }
+
+    // simdjson enforces a nesting limit internally when descending: the on-demand development checks
+    // (turned on for PHP debug builds by php_simdjson.h) count *every* container, including empty ones,
+    // whereas simdjson_decode -- and the manual non-empty check in simdjson_ondemand_create_value --
+    // do not count empty containers. Handing the parser one extra level keeps that internal backstop
+    // from rejecting a document simdjson_decode accepts (an over-limit document still hits the manual
+    // check first, so this relaxes only the backstop, never the effective limit the caller asked for).
+    // Saturates at simdjson::SIMDJSON_MAX_DEPTH so an already-maximal depth does not push allocate()
+    // over its cap (that value is exactly what set_max_depth rejects beyond).
+    size_t ondemand_max_depth = depth < simdjson::SIMDJSON_MAX_DEPTH ? depth + 1 : depth;
+
+    auto alloc_error = state->parser->ondemand_parser.allocate(batch_size, ondemand_max_depth);
+    if (UNEXPECTED(alloc_error)) {
+        *error = (simdjson_php_error_code) alloc_error;
+        if (state->json) {
+            zend_string_release_ex(state->json, 0);
+        }
+        php_simdjson_free_parser(state->parser);
+        delete state;
+        return NULL;
+    }
+
+    auto stream_result = state->parser->ondemand_parser.iterate_many(view, batch_size);
+    if (UNEXPECTED(stream_result.error())) {
+        *error = (simdjson_php_error_code) stream_result.error();
+        if (state->json) {
+            zend_string_release_ex(state->json, 0);
+        }
+        php_simdjson_free_parser(state->parser);
+        delete state;
+        return NULL;
+    }
+    state->stream = std::move(stream_result.value_unsafe());
+
+    return state;
+}
+
+void simdjson_decode_iterator_free(simdjson_decode_iterator_state *state) {
+    if (state) {
+        // Tear down the document stream before releasing the input it reads. When simdjson threading
+        // is enabled, a stream runs stage 1 in a background worker that reads the input directly (for
+        // a reused zend_string buffer); destroying the stream stops and joins that worker. Reset it
+        // first (its move-assignment stops the worker) so the input can never be freed while a worker
+        // still reads it, then free the parser and the remaining members.
+        state->stream = simdjson::ondemand::document_stream();
+        if (state->json) {
+            zend_string_release_ex(state->json, 0);
+            state->json = NULL;
+        }
+        php_simdjson_free_parser(state->parser);
+        delete state;
+    }
+}
+
+zend_long simdjson_decode_iterator_current_index(const simdjson_decode_iterator_state *state) {
+    return state ? state->index : -1;
+}
+
+bool simdjson_decode_iterator_advance(simdjson_decode_iterator_state *state, zval *return_value, simdjson_php_error_code *error) {
+    *error = simdjson::SUCCESS;
+    if (!state || state->finished) {
+        return false;
+    }
+
+    if (state->index < 0) {
+        // First call: fetch the initial position. state->index only becomes >= 0 after a
+        // successful advance, and any failure on this first call sets state->finished (checked
+        // above), so this branch is only ever taken once.
+        state->it = state->stream.begin();
+    } else {
+        ++state->it;
+    }
+
+    if (state->it.at_end()) {
+        // simdjson stops cleanly after the last complete document and only reports leftover bytes
+        // (e.g. a truncated final document) through truncated_bytes(). Treat a non-empty remainder as
+        // invalid input so a broken trailing document raises an exception instead of silently ending
+        // iteration. Empty input and trailing whitespace leave truncated_bytes() at zero.
+        if (UNEXPECTED(state->stream.truncated_bytes() > 0)) {
+            state->finished = true;
+            *error = simdjson::TAPE_ERROR;
+            return false;
+        }
+        state->finished = true;
+        return false;
+    }
+
+    auto it_error = state->it.error();
+    if (UNEXPECTED(it_error)) {
+        state->finished = true;
+        *error = (simdjson_php_error_code) it_error;
+        return false;
+    }
+
+    simdjson::ondemand::document_reference doc = (*state->it).value_unsafe();
+
+#if PHP_VERSION_ID >= 80200
+    // Make space for new keys before decoding the next document, same as simdjson_convert_element.
+    if (UNEXPECTED(state->parser->dedup_used > SIMDJSON_DEDUP_STRING_COUNT / 2)) {
+        simdjson_dedup_cache_release(state->parser);
+    }
+#endif
+
+    simdjson_php_error_code convert_error = simdjson_ondemand_create_document(state->parser, doc, return_value, state->associative, state->depth);
+    if (UNEXPECTED(convert_error)) {
+        state->finished = true;
+        *error = convert_error;
+        return false;
+    }
+
+    state->index++;
+    return true;
 }
