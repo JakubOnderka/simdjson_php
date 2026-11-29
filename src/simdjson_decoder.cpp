@@ -314,6 +314,7 @@ static zend_always_inline zend_string* simdjson_dedup_key(HashTable *ht, const c
     // This should make computation faster, as we know array size
     ZEND_ASSERT(ht != NULL);
     ZEND_ASSERT(ht->nTableMask == HT_SIZE_TO_MASK(SIMDJSON_DEDUP_STRING_COUNT));
+    ZEND_ASSERT(len != 0);
 
     p = simdjson_hash_str_find_bucket(ht, str, len, h);
     if (p) { // Key already exists, reuse
