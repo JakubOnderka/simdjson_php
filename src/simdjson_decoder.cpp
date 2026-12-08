@@ -254,8 +254,7 @@ static zend_always_inline Bucket *simdjson_hash_str_find_bucket(const HashTable 
 	while (idx != HT_INVALID_IDX) {
 		ZEND_ASSERT(idx < HT_IDX_TO_HASH(ht->nTableSize));
 		p = HT_HASH_TO_BUCKET_EX(arData, idx);
-		ZEND_ASSERT(p->key != NULL);
-		if (p->h == h && zend_string_equals_cstr(p->key, str, len)) {
+		if (p->h == h && p->key != NULL && zend_string_equals_cstr(p->key, str, len)) {
 			return p;
 		}
 		idx = Z_NEXT(p->val);
