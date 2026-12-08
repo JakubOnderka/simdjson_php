@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-18 22:03:26 +0100. version 5.3.0 Do not edit! */
+/* auto-generated on 2026-11-29 17:14:22 +0100. version 5.4.1 Do not edit! */
 /* including simdjson.cpp:  */
 /* begin file simdjson.cpp */
 #define SIMDJSON_SRC_SIMDJSON_CPP
@@ -2753,6 +2753,7 @@ namespace std {
 
 #include <string>
 #include <ostream>
+#include <type_traits>
 
 namespace simdjson {
 
@@ -2853,6 +2854,45 @@ private:
 };
 
 namespace internal {
+
+#if SIMDJSON_EXCEPTIONS
+/**
+ * simdjson_result<T> converts to T (throwing on error) through two overloads
+ * of the same conversion operator, chosen by the value category of the result:
+ *
+ * - operator T() &&, which moves the value out of an rvalue result, and
+ * - operator T() const&, which copies the value out of an lvalue result.
+ *
+ * Both return T, not a reference: if the lvalue overload returned const T&
+ * and the rvalue one T&&, calls such as std::vector<T>::push_back(result)
+ * would be ambiguous between the const T& and T&& overloads.
+ *
+ * An overload that is not wanted is disabled by making it convert to a
+ * placeholder type that nothing converts to:
+ *
+ * - the lvalue overload is disabled when T is not copy constructible;
+ * - the rvalue overload is disabled when T is trivially copyable (enums,
+ *   numbers, std::string_view, dom::element...), since moving such a T is the
+ *   same as copying it. Having a single conversion to an enumeration type
+ *   keeps switch (result) valid: clang rejects a switch condition with
+ *   several conversion functions to integral or enumeration types.
+ */
+struct simdjson_result_no_lvalue_conversion {
+  simdjson_result_no_lvalue_conversion() = delete;
+};
+struct simdjson_result_no_rvalue_conversion {
+  simdjson_result_no_rvalue_conversion() = delete;
+};
+
+template<typename T>
+using simdjson_result_lvalue_conversion_t = typename std::conditional<
+    std::is_copy_constructible<T>::value, T, simdjson_result_no_lvalue_conversion>::type;
+
+template<typename T>
+using simdjson_result_rvalue_conversion_t = typename std::conditional<
+    std::is_copy_constructible<T>::value && std::is_trivially_copyable<T>::value,
+    simdjson_result_no_rvalue_conversion, T>::type;
+#endif // SIMDJSON_EXCEPTIONS
 
 /**
  * The result of a simdjson operation that could fail.
@@ -2963,12 +3003,24 @@ struct simdjson_result_base : protected std::pair<T, error_code> {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 #endif // SIMDJSON_EXCEPTIONS
 
@@ -3123,12 +3175,24 @@ struct simdjson_result : public internal::simdjson_result_base<T> {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = typename internal::simdjson_result_base<T>::rvalue_conversion_type;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = typename internal::simdjson_result_base<T>::lvalue_conversion_type;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 #endif // SIMDJSON_EXCEPTIONS
 
   /**
@@ -10112,8 +10176,14 @@ simdjson_inline T&& simdjson_result_base<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -10189,8 +10259,13 @@ simdjson_inline T&& simdjson_result<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<internal::simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  return internal::simdjson_result_base<T>::operator lvalue_conversion_type();
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -11897,7 +11972,7 @@ SIMDJSON_DLLIMPORTEXPORT const uint64_t simdjson::internal::power_of_five_128[]=
 #define SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL) SIMDJSON_CAT(SIMDJSON_IMPLEMENTATION_ID_, IMPL)
 #define SIMDJSON_IMPLEMENTATION_ID SIMDJSON_IMPLEMENTATION_ID_FOR(SIMDJSON_IMPLEMENTATION)
 
-#define SIMDJSON_IMPLEMENTATION_IS(IMPL) SIMDJSON_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL)
+#define SIMDJSON_IMPLEMENTATION_IS(IMPL) (SIMDJSON_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL))
 
 //
 // First, figure out which implementations can be run. Doing it here makes it so we don't have to worry about the order
@@ -12051,7 +12126,7 @@ SIMDJSON_DLLIMPORTEXPORT const uint64_t simdjson::internal::power_of_five_128[]=
 #endif // SIMDJSON_BUILTIN_IMPLEMENTATION
 
 #define SIMDJSON_BUILTIN_IMPLEMENTATION_ID SIMDJSON_IMPLEMENTATION_ID_FOR(SIMDJSON_BUILTIN_IMPLEMENTATION)
-#define SIMDJSON_BUILTIN_IMPLEMENTATION_IS(IMPL) SIMDJSON_BUILTIN_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL)
+#define SIMDJSON_BUILTIN_IMPLEMENTATION_IS(IMPL) (SIMDJSON_BUILTIN_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL))
 
 #endif // SIMDJSON_IMPLEMENTATION_DETECTION_H
 /* end file simdjson/implementation_detection.h */
@@ -15821,12 +15896,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -17656,8 +17743,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -19322,6 +19415,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -19331,17 +19436,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -19908,7 +20003,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -20168,9 +20266,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -20180,27 +20278,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -20224,6 +20322,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -20236,16 +20335,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -21501,6 +21600,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -21618,6 +21726,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -22123,20 +22240,21 @@ namespace simdjson { namespace arm64 { namespace { namespace stage1 {
 simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
   if (bits == 0) { return; }
 
+  uint32_t *dst = this->tail;
   const int cnt = static_cast<int>(count_ones(bits));
 #if SIMDJSON_PREFER_REVERSE_BITS
   bits = reverse_bits(bits);
 #endif
-  write_indexes<0, 4>(idx, bits);
+  write_indexes<0, 4>(dst, idx, bits);
   if (simdjson_unlikely(4 < cnt)) {
-    write_indexes_stepped<4, 24, 2>(idx, bits, cnt);
+    write_indexes_stepped<4, 24, 2>(dst, idx, bits, cnt);
   }
   if (simdjson_unlikely(24 < cnt)) {
     for (int i = 24; i < cnt; ++i) {
-      write_index(idx, bits, i);
+      write_index(dst, idx, bits, i);
     }
   }
-  this->tail += cnt;
+  this->tail = dst + cnt;
 }
 
 }}}} // namespace simdjson::arm64::(anonymous)::stage1
@@ -23575,12 +23693,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -25410,8 +25540,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -26917,6 +27053,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -26926,17 +27074,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -27503,7 +27641,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -27763,9 +27904,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -27775,27 +27916,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -27819,6 +27960,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -27831,16 +27973,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -29096,6 +29238,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -29213,6 +29364,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -31131,12 +31291,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -32966,8 +33138,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -34453,6 +34631,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -34462,17 +34652,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -35039,7 +35219,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -35299,9 +35482,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -35311,27 +35494,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -35355,6 +35538,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -35367,16 +35551,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -36632,6 +36816,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -36749,6 +36942,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -37347,6 +37549,7 @@ simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
     // Unfortunately, in other cases,
     // it helps tremendously.
     if (bits == 0) { return; }
+    uint32_t *dst = this->tail;
 
     const __m512i indexes = _mm512_maskz_compress_epi8(bits, _mm512_set_epi32(
       0x3f3e3d3c, 0x3b3a3938, 0x37363534, 0x33323130,
@@ -37358,21 +37561,21 @@ simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
 
     const auto count = count_ones(bits);
     __m512i t0 = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(indexes));
-    _mm512_storeu_si512(this->tail, _mm512_add_epi32(t0, start_index));
+    _mm512_storeu_si512(dst, _mm512_add_epi32(t0, start_index));
 
     if(count > 16) {
       const __m512i t1 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 1));
-      _mm512_storeu_si512(this->tail + 16, _mm512_add_epi32(t1, start_index));
+      _mm512_storeu_si512(dst + 16, _mm512_add_epi32(t1, start_index));
       if(count > 32) {
         const __m512i t2 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 2));
-        _mm512_storeu_si512(this->tail + 32, _mm512_add_epi32(t2, start_index));
+        _mm512_storeu_si512(dst + 32, _mm512_add_epi32(t2, start_index));
         if(count > 48) {
           const __m512i t3 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 3));
-          _mm512_storeu_si512(this->tail + 48, _mm512_add_epi32(t3, start_index));
+          _mm512_storeu_si512(dst + 48, _mm512_add_epi32(t3, start_index));
         }
       }
     }
-    this->tail += count;
+    this->tail = dst + count;
 }
 }}}}
 SIMDJSON_POP_DISABLE_WARNINGS
@@ -38831,12 +39034,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -40666,8 +40881,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -42272,6 +42493,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -42281,17 +42514,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -42858,7 +43081,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -43118,9 +43344,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -43130,27 +43356,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -43174,6 +43400,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -43186,16 +43413,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -44451,6 +44678,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -44568,6 +44804,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -46917,12 +47162,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -48752,8 +49009,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -50693,6 +50956,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -50702,17 +50977,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -51279,7 +51544,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -51539,9 +51807,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -51551,27 +51819,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -51595,6 +51863,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -51607,16 +51876,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -52872,6 +53141,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -52989,6 +53267,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -54861,12 +55148,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -56696,8 +56995,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -58129,6 +58434,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -58138,17 +58455,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -58715,7 +59022,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -58975,9 +59285,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -58987,27 +59297,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -59031,6 +59341,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -59043,16 +59354,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -60308,6 +60619,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -60425,6 +60745,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -62234,12 +62563,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -64069,8 +64410,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -65461,6 +65808,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -65470,17 +65829,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -66047,7 +66396,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -66307,9 +66659,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -66319,27 +66671,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -66363,6 +66715,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -66375,16 +66728,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -67640,6 +67993,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -67757,6 +68119,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -69604,12 +69975,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -71439,8 +71822,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -73265,6 +73654,18 @@ using namespace simd;
       this->error |= this->prev_incomplete;
     }
 
+    template<int N> struct chunk_index {};
+
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<0>) {
+      this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
+    }
+
+    template<int CHUNK>
+    simdjson_inline void check_utf8_chunks(const simd8x64<uint8_t>& input, chunk_index<CHUNK>) {
+      this->check_utf8_chunks(input, chunk_index<CHUNK - 1>());
+      this->check_utf8_bytes(input.get<CHUNK>(), input.get<CHUNK - 1>());
+    }
+
     simdjson_inline void check_next_input(const simd8x64<uint8_t>& input) {
       if(simdjson_likely(is_ascii(input))) {
         this->error |= this->prev_incomplete;
@@ -73274,17 +73675,7 @@ using namespace simd;
                 ||(simd8x64<uint8_t>::NUM_CHUNKS == 2)
                 || (simd8x64<uint8_t>::NUM_CHUNKS == 4),
                 "We support one, two or four chunks per 64-byte block.");
-        SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 1) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-        } else SIMDJSON_IF_CONSTEXPR (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-          this->check_utf8_bytes(input.get<0>(), this->prev_input_block);
-          this->check_utf8_bytes(input.get<1>(), input.get<0>());
-          this->check_utf8_bytes(input.get<2>(), input.get<1>());
-          this->check_utf8_bytes(input.get<3>(), input.get<2>());
-        }
+        this->check_utf8_chunks(input, chunk_index<simd8x64<uint8_t>::NUM_CHUNKS - 1>());
         this->prev_incomplete = is_incomplete(input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>());
         this->prev_input_block = input.get<simd8x64<uint8_t>::NUM_CHUNKS-1>();
       }
@@ -73851,7 +74242,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -74111,9 +74505,9 @@ public:
     * it tends to minimize the total number of instructions which is
     * beneficial.
     */
-  simdjson_inline void write_index(uint32_t idx, uint64_t& rev_bits, int i) {
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& rev_bits, int i) {
     int lz = leading_zeroes(rev_bits);
-    this->tail[i] = static_cast<uint32_t>(idx) + lz;
+    dst[i] = static_cast<uint32_t>(idx) + lz;
     rev_bits = zero_leading_bit(rev_bits, lz);
   }
 #else
@@ -74123,27 +74517,27 @@ public:
     * algorithm can be competitive.
     */
 
-  simdjson_inline void write_index(uint32_t idx, uint64_t& bits, int i) {
-    this->tail[i] = idx + trailing_zeroes(bits);
+  simdjson_inline void write_index(uint32_t *dst, uint32_t idx, uint64_t& bits, int i) {
+    dst[i] = idx + trailing_zeroes(bits);
     bits = clear_lowest_bit(bits);
   }
 #endif // SIMDJSON_PREFER_REVERSE_BITS
 
   template <int START, int N>
-  simdjson_inline int write_indexes(uint32_t idx, uint64_t& bits) {
-    write_index(idx, bits, START);
+  simdjson_inline int write_indexes(uint32_t *dst, uint32_t idx, uint64_t& bits) {
+    write_index(dst, idx, bits, START);
     SIMDJSON_IF_CONSTEXPR (N > 1) {
-      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(idx, bits);
+      write_indexes<(N-1>0?START+1:START), (N-1>=0?N-1:1)>(dst, idx, bits);
     }
     return START+N;
   }
 
   template <int START, int END, int STEP>
-  simdjson_inline int write_indexes_stepped(uint32_t idx, uint64_t& bits, int cnt) {
-    write_indexes<START, STEP>(idx, bits);
+  simdjson_inline int write_indexes_stepped(uint32_t *dst, uint32_t idx, uint64_t& bits, int cnt) {
+    write_indexes<START, STEP>(dst, idx, bits);
     SIMDJSON_IF_CONSTEXPR ((START+STEP)  < END) {
       if (simdjson_unlikely((START+STEP) < cnt)) {
-        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(idx, bits, cnt);
+        write_indexes_stepped<(START+STEP<END?START+STEP:END), END, STEP>(dst, idx, bits, cnt);
       }
     }
     return ((END-START) % STEP) == 0 ? END : (END-START) - ((END-START) % STEP) + STEP;
@@ -74167,6 +74561,7 @@ public:
     if (bits == 0)
         return;
 
+    uint32_t *dst = this->tail;
     int cnt = static_cast<int>(count_ones(bits));
 
 #if SIMDJSON_PREFER_REVERSE_BITS
@@ -74179,16 +74574,16 @@ public:
 #endif
     static constexpr const int STEP_UNTIL = 24;
 
-    write_indexes_stepped<0, STEP_UNTIL, STEP>(idx, bits, cnt);
+    write_indexes_stepped<0, STEP_UNTIL, STEP>(dst, idx, bits, cnt);
     SIMDJSON_IF_CONSTEXPR (STEP_UNTIL < 64) {
       if (simdjson_unlikely(STEP_UNTIL < cnt)) {
         for (int i=STEP_UNTIL; i<cnt; i++) {
-          write_index(idx, bits, i);
+          write_index(dst, idx, bits, i);
         }
       }
     }
 
-    this->tail += cnt;
+    this->tail = dst + cnt;
   }
 #endif // SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 
@@ -75444,6 +75839,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -75561,6 +75965,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -76973,12 +77386,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -78808,8 +79233,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -79488,7 +79919,10 @@ simdjson_inline uint32_t filter_comma_delimited(
   parser.n_structural_indexes = write_idx;
   parser.structural_indexes[write_idx] = sentinel;
 
-  if (parser.n_structural_indexes == 0) { return 0; }
+  if (parser.n_structural_indexes == 0) {
+    next_batch_start = sentinel;
+    return 0;
+  }
 
   if (is_final) {
     // Final batch: use standard boundary detection on filtered indexes
@@ -79725,6 +80159,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
@@ -79842,6 +80285,15 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t 
         dst[bs_dist] = escape_result;
         src += bs_dist + 2;
         dst += bs_dist + 1;
+        // Decode adjacent simple escapes without going back to the scanner.
+        while (src[0] == '\\' && src[1] != 'u') {
+          escape_result = escape_map[src[1]];
+          if (escape_result == 0u) {
+            return nullptr; /* bogus escape value is an error */
+          }
+          *dst++ = escape_result;
+          src += 2;
+        }
       }
     } else {
       /* they are the same. Since they can't co-occur, it means we
