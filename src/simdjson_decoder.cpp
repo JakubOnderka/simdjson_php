@@ -527,20 +527,19 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
                 break;
             }
 
+            zend_array *ht = simdjson_init_mixed_array(return_value, json_object.size());
+
             if (UNEXPECTED(json_object.size() == 0xFFFFFF)) {
                 /* Support objects that contains more that 0xFFFFFF elements */
-                zend_array *arr = simdjson_init_mixed_array(return_value, 0xFFFFFF);
                 for (simdjson::dom::key_value_pair field : json_object) {
                     zval array_element;
                     simdjson_create_array(parser, field.value, &array_element);
                     zend_string *key = simdjson_string_init(field.key.data(), field.key.size());
-                    zend_symtable_update(arr, key, &array_element);
+                    zend_symtable_update(ht, key, &array_element);
                     zend_string_release_ex(key, 0);
                 }
                 break;
             }
-
-            HashTable *ht = simdjson_init_mixed_array(return_value, json_object.size());
 
             for (simdjson::dom::key_value_pair field : json_object) {
                 zval array_element;
@@ -604,6 +603,32 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
         case simdjson::dom::element_type::OBJECT : {
             const auto json_object = element.get_object().value_unsafe();
             HashTable *ht = simdjson_init_object(return_value, json_object.size());
+
+            if (UNEXPECTED(json_object.size() == 0xFFFFFF)) {
+                // The DOM member count is saturated, so the property table may need to grow.
+                for (simdjson::dom::key_value_pair field : json_object) {
+                    const char *data = field.key.data();
+                    size_t size = field.key.size();
+                    if (UNEXPECTED(size > 0 && data[0] == '\0')) {
+                        zval_ptr_dtor(return_value);
+                        ZVAL_NULL(return_value);
+                        return SIMDJSON_PHP_ERR_INVALID_PHP_PROPERTY;
+                    }
+
+                    zval value;
+                    simdjson_php_error_code error = simdjson_create_object(parser, field.value, &value);
+                    if (UNEXPECTED(error)) {
+                        zval_ptr_dtor(return_value);
+                        ZVAL_NULL(return_value);
+                        return error;
+                    }
+
+                    zend_string *key = simdjson_string_init(data, size);
+                    zend_hash_update(ht, key, &value);
+                    zend_string_release_ex(key, 0);
+                }
+                break;
+            }
 
             for (simdjson::dom::key_value_pair field : json_object) {
                 const char *data = field.key.data();
