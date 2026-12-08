@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-18 22:03:26 +0100. version 5.3.0 Do not edit! */
+/* auto-generated on 2026-11-29 17:14:22 +0100. version 5.4.1 Do not edit! */
 /* including simdjson.h:  */
 /* begin file simdjson.h */
 #ifndef SIMDJSON_H
@@ -2774,7 +2774,7 @@ namespace std {
 #define SIMDJSON_SIMDJSON_VERSION_H
 
 /** The version of simdjson being used (major.minor.revision) */
-#define SIMDJSON_VERSION "5.3.0"
+#define SIMDJSON_VERSION "5.4.1"
 
 namespace simdjson {
 enum {
@@ -2785,11 +2785,11 @@ enum {
   /**
    * The minor version (major.MINOR.revision) of simdjson being used.
    */
-  SIMDJSON_VERSION_MINOR = 3,
+  SIMDJSON_VERSION_MINOR = 4,
   /**
    * The revision (major.minor.REVISION) of simdjson being used.
    */
-  SIMDJSON_VERSION_REVISION = 0
+  SIMDJSON_VERSION_REVISION = 1
 };
 } // namespace simdjson
 
@@ -2816,6 +2816,7 @@ enum {
 
 #include <string>
 #include <ostream>
+#include <type_traits>
 
 namespace simdjson {
 
@@ -2916,6 +2917,45 @@ private:
 };
 
 namespace internal {
+
+#if SIMDJSON_EXCEPTIONS
+/**
+ * simdjson_result<T> converts to T (throwing on error) through two overloads
+ * of the same conversion operator, chosen by the value category of the result:
+ *
+ * - operator T() &&, which moves the value out of an rvalue result, and
+ * - operator T() const&, which copies the value out of an lvalue result.
+ *
+ * Both return T, not a reference: if the lvalue overload returned const T&
+ * and the rvalue one T&&, calls such as std::vector<T>::push_back(result)
+ * would be ambiguous between the const T& and T&& overloads.
+ *
+ * An overload that is not wanted is disabled by making it convert to a
+ * placeholder type that nothing converts to:
+ *
+ * - the lvalue overload is disabled when T is not copy constructible;
+ * - the rvalue overload is disabled when T is trivially copyable (enums,
+ *   numbers, std::string_view, dom::element...), since moving such a T is the
+ *   same as copying it. Having a single conversion to an enumeration type
+ *   keeps switch (result) valid: clang rejects a switch condition with
+ *   several conversion functions to integral or enumeration types.
+ */
+struct simdjson_result_no_lvalue_conversion {
+  simdjson_result_no_lvalue_conversion() = delete;
+};
+struct simdjson_result_no_rvalue_conversion {
+  simdjson_result_no_rvalue_conversion() = delete;
+};
+
+template<typename T>
+using simdjson_result_lvalue_conversion_t = typename std::conditional<
+    std::is_copy_constructible<T>::value, T, simdjson_result_no_lvalue_conversion>::type;
+
+template<typename T>
+using simdjson_result_rvalue_conversion_t = typename std::conditional<
+    std::is_copy_constructible<T>::value && std::is_trivially_copyable<T>::value,
+    simdjson_result_no_rvalue_conversion, T>::type;
+#endif // SIMDJSON_EXCEPTIONS
 
 /**
  * The result of a simdjson operation that could fail.
@@ -3026,12 +3066,24 @@ struct simdjson_result_base : protected std::pair<T, error_code> {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 #endif // SIMDJSON_EXCEPTIONS
 
@@ -3186,12 +3238,24 @@ struct simdjson_result : public internal::simdjson_result_base<T> {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = typename internal::simdjson_result_base<T>::rvalue_conversion_type;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = typename internal::simdjson_result_base<T>::lvalue_conversion_type;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 #endif // SIMDJSON_EXCEPTIONS
 
   /**
@@ -3939,8 +4003,14 @@ simdjson_inline T&& simdjson_result_base<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -4016,8 +4086,13 @@ simdjson_inline T&& simdjson_result<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<internal::simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  return internal::simdjson_result_base<T>::operator lvalue_conversion_type();
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -4963,7 +5038,9 @@ private:
  * @param s The padded_string instance.
  * @throw if there is an error with the underlying output stream. simdjson itself will not throw.
  */
-inline std::ostream& operator<<(std::ostream& out, const padded_string& s) { return out << s.data(); }
+inline std::ostream& operator<<(std::ostream& out, const padded_string& s) {
+  return out.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
 
 #if SIMDJSON_EXCEPTIONS
 /**
@@ -5918,6 +5995,9 @@ inline padded_string padded_string_builder::build() const noexcept {
 }
 
 inline padded_string padded_string_builder::convert() noexcept {
+  if (data != nullptr) {
+    std::memset(data + size, 0, SIMDJSON_PADDING);
+  }
   padded_string result{};
   result.data_ptr = data;
   result.viable_size = size;
@@ -15850,7 +15930,7 @@ inline std::string fractured_json_string(std::string_view json_str,
 #define SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL) SIMDJSON_CAT(SIMDJSON_IMPLEMENTATION_ID_, IMPL)
 #define SIMDJSON_IMPLEMENTATION_ID SIMDJSON_IMPLEMENTATION_ID_FOR(SIMDJSON_IMPLEMENTATION)
 
-#define SIMDJSON_IMPLEMENTATION_IS(IMPL) SIMDJSON_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL)
+#define SIMDJSON_IMPLEMENTATION_IS(IMPL) (SIMDJSON_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL))
 
 //
 // First, figure out which implementations can be run. Doing it here makes it so we don't have to worry about the order
@@ -16004,7 +16084,7 @@ inline std::string fractured_json_string(std::string_view json_str,
 #endif // SIMDJSON_BUILTIN_IMPLEMENTATION
 
 #define SIMDJSON_BUILTIN_IMPLEMENTATION_ID SIMDJSON_IMPLEMENTATION_ID_FOR(SIMDJSON_BUILTIN_IMPLEMENTATION)
-#define SIMDJSON_BUILTIN_IMPLEMENTATION_IS(IMPL) SIMDJSON_BUILTIN_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL)
+#define SIMDJSON_BUILTIN_IMPLEMENTATION_IS(IMPL) (SIMDJSON_BUILTIN_IMPLEMENTATION_ID == SIMDJSON_IMPLEMENTATION_ID_FOR(IMPL))
 
 #endif // SIMDJSON_IMPLEMENTATION_DETECTION_H
 /* end file simdjson/implementation_detection.h */
@@ -18816,12 +18896,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -20651,8 +20743,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -21483,12 +21581,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -23318,8 +23428,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -24643,12 +24759,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -26478,8 +26606,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -27784,12 +27918,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -29619,8 +29765,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -31046,12 +31198,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -32881,8 +33045,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -34645,12 +34815,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -36480,8 +36662,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -37736,12 +37924,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -39571,8 +39771,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -40797,12 +41003,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -42632,8 +42850,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -43892,12 +44116,24 @@ struct implementation_simdjson_result_base {
    */
   simdjson_inline T&& take_value() && noexcept(false);
 
+  using rvalue_conversion_type = internal::simdjson_result_rvalue_conversion_t<T>;
   /**
-   * Cast to the value (will throw on error).
+   * Cast an rvalue result to the value, moving it (will throw on error).
+   * Disabled when T is trivially copyable: the conversion below is used instead.
    *
    * @throw simdjson_error if there was an error.
    */
-  simdjson_inline operator T&&() && noexcept(false);
+  simdjson_inline operator rvalue_conversion_type() && noexcept(false);
+
+  using lvalue_conversion_type = internal::simdjson_result_lvalue_conversion_t<T>;
+  /**
+   * Cast a result to a copy of the value (will throw on error). This allows,
+   * for example, passing an lvalue simdjson_result<dom::element> to a function
+   * that takes a dom::element. Disabled when T is not copy constructible.
+   *
+   * @throw simdjson_error if there was an error.
+   */
+  simdjson_inline operator lvalue_conversion_type() const& noexcept(false);
 
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -45727,8 +45963,14 @@ simdjson_inline T&& implementation_simdjson_result_base<T>::take_value() && noex
 }
 
 template<typename T>
-simdjson_inline implementation_simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline implementation_simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<implementation_simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline implementation_simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -75429,6 +75671,8 @@ namespace simdjson {
 /* skipped duplicate #include "simdjson/jsonpathutil.h" */
 /* skipped duplicate #include "simdjson/annotations.h" */
 
+#include <type_traits>
+
 #endif // SIMDJSON_GENERIC_ONDEMAND_DEPENDENCIES_H
 /* end file simdjson/generic/ondemand/dependencies.h */
 
@@ -78444,6 +78688,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -81193,6 +81444,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -81509,6 +81762,7 @@ public:
   simdjson_inline simdjson_result(arm64::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<arm64::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<arm64::ondemand::object> get_object() & noexcept;
@@ -81721,9 +81975,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -84794,6 +85048,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -84897,6 +85160,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -84908,6 +85174,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -88038,6 +88307,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -88201,6 +88471,10 @@ simdjson_inline error_code simdjson_result<arm64::ondemand::document_reference>:
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<arm64::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<arm64::ondemand::array_iterator> simdjson_result<arm64::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -88652,6 +88926,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -89704,28 +90011,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -89748,20 +90160,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -89770,81 +90209,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -93298,15 +93709,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -93460,15 +93880,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -97316,6 +97745,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -100065,6 +100501,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -100381,6 +100819,7 @@ public:
   simdjson_inline simdjson_result(fallback::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<fallback::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<fallback::ondemand::object> get_object() & noexcept;
@@ -100593,9 +101032,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -103666,6 +104105,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -103769,6 +104217,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -103780,6 +104231,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -106910,6 +107364,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -107073,6 +107528,10 @@ simdjson_inline error_code simdjson_result<fallback::ondemand::document_referenc
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<fallback::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<fallback::ondemand::array_iterator> simdjson_result<fallback::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -107524,6 +107983,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -108576,28 +109068,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -108620,20 +109217,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -108642,81 +109266,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -112170,15 +112766,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -112332,15 +112937,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -116681,6 +117295,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -119430,6 +120051,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -119746,6 +120369,7 @@ public:
   simdjson_inline simdjson_result(haswell::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<haswell::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<haswell::ondemand::object> get_object() & noexcept;
@@ -119958,9 +120582,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -123031,6 +123655,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -123134,6 +123767,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -123145,6 +123781,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -126275,6 +126914,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -126438,6 +127078,10 @@ simdjson_inline error_code simdjson_result<haswell::ondemand::document_reference
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<haswell::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<haswell::ondemand::array_iterator> simdjson_result<haswell::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -126889,6 +127533,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -127941,28 +128618,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -127985,20 +128767,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -128007,81 +128816,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -131535,15 +132316,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -131697,15 +132487,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -136027,6 +136826,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -138776,6 +139582,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -139092,6 +139900,7 @@ public:
   simdjson_inline simdjson_result(icelake::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<icelake::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<icelake::ondemand::object> get_object() & noexcept;
@@ -139304,9 +140113,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -142377,6 +143186,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -142480,6 +143298,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -142491,6 +143312,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -145621,6 +146445,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -145784,6 +146609,10 @@ simdjson_inline error_code simdjson_result<icelake::ondemand::document_reference
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<icelake::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<icelake::ondemand::array_iterator> simdjson_result<icelake::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -146235,6 +147064,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -147287,28 +148149,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -147331,20 +148298,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -147353,81 +148347,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -150881,15 +151847,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -151043,15 +152018,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -155494,6 +156478,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -158243,6 +159234,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -158559,6 +159552,7 @@ public:
   simdjson_inline simdjson_result(ppc64::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<ppc64::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<ppc64::ondemand::object> get_object() & noexcept;
@@ -158771,9 +159765,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -161844,6 +162838,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -161947,6 +162950,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -161958,6 +162964,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -165088,6 +166097,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -165251,6 +166261,10 @@ simdjson_inline error_code simdjson_result<ppc64::ondemand::document_reference>:
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<ppc64::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<ppc64::ondemand::array_iterator> simdjson_result<ppc64::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -165702,6 +166716,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -166754,28 +167801,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -166798,20 +167950,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -166820,81 +167999,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -170348,15 +171499,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -170510,15 +171670,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -175298,6 +176467,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -178047,6 +179223,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -178363,6 +179541,7 @@ public:
   simdjson_inline simdjson_result(westmere::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<westmere::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<westmere::ondemand::object> get_object() & noexcept;
@@ -178575,9 +179754,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -181648,6 +182827,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -181751,6 +182939,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -181762,6 +182953,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -184892,6 +186086,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -185055,6 +186250,10 @@ simdjson_inline error_code simdjson_result<westmere::ondemand::document_referenc
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<westmere::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<westmere::ondemand::array_iterator> simdjson_result<westmere::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -185506,6 +186705,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -186558,28 +187790,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -186602,20 +187939,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -186624,81 +187988,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -190152,15 +191488,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -190314,15 +191659,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -194560,6 +195914,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -197309,6 +198670,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -197625,6 +198988,7 @@ public:
   simdjson_inline simdjson_result(lsx::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<lsx::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<lsx::ondemand::object> get_object() & noexcept;
@@ -197837,9 +199201,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -200910,6 +202274,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -201013,6 +202386,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -201024,6 +202400,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -204154,6 +205533,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -204317,6 +205697,10 @@ simdjson_inline error_code simdjson_result<lsx::ondemand::document_reference>::r
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<lsx::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<lsx::ondemand::array_iterator> simdjson_result<lsx::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -204768,6 +206152,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -205820,28 +207237,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -205864,20 +207386,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -205886,81 +207435,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -209414,15 +210935,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -209576,15 +211106,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -213853,6 +215392,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -216602,6 +218148,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -216918,6 +218466,7 @@ public:
   simdjson_inline simdjson_result(lasx::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<lasx::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<lasx::ondemand::object> get_object() & noexcept;
@@ -217130,9 +218679,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -220203,6 +221752,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -220306,6 +221864,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -220317,6 +221878,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -223447,6 +225011,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -223610,6 +225175,10 @@ simdjson_inline error_code simdjson_result<lasx::ondemand::document_reference>::
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<lasx::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<lasx::ondemand::array_iterator> simdjson_result<lasx::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -224061,6 +225630,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -225113,28 +226715,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -225157,20 +226864,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -225179,81 +226913,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -228707,15 +230413,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -228869,15 +230584,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -233159,6 +234883,13 @@ public:
    */
   simdjson_warn_unused error_code validate_container() noexcept;
   static simdjson_inline bool has_backslash(const uint8_t *src, size_t len) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept;
+  template <typename BQ>
+  static simdjson_inline bool has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept;
+  static simdjson_inline size_t count_digits(const uint8_t *p) noexcept;
+  static simdjson_inline error_code validate_number(const uint8_t *src) noexcept;
+  static simdjson_inline error_code validate_scalar(const uint8_t *src, bool last) noexcept;
   /**
    * Calls the visitor for the array or object at the start position and everything in it,
    * without recursion (see document::visit()). The container is at depth parent_depth + 1. At
@@ -235908,6 +237639,8 @@ public:
   simdjson_inline document_reference(const document_reference &other) noexcept = default;
   simdjson_inline document_reference& operator=(const document_reference &other) noexcept = default;
   simdjson_inline void rewind() noexcept;
+  /** @copydoc document::validate() */
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
   simdjson_inline simdjson_result<array> get_array() & noexcept;
   simdjson_inline simdjson_result<object> get_object() & noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() noexcept;
@@ -236224,6 +237957,7 @@ public:
   simdjson_inline simdjson_result(rvv_vls::ondemand::document_reference value, error_code error) noexcept;
   simdjson_inline simdjson_result() noexcept {}
   simdjson_inline error_code rewind() noexcept;
+  simdjson_warn_unused simdjson_inline error_code validate() noexcept;
 
   simdjson_inline simdjson_result<rvv_vls::ondemand::array> get_array() & noexcept;
   simdjson_inline simdjson_result<rvv_vls::ondemand::object> get_object() & noexcept;
@@ -236436,9 +238170,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -239509,6 +241243,15 @@ concept deserialize_in_place =
     !std::is_trivially_copyable_v<typename T::value_type> &&
     (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
 
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
 // Removes the last element of the container on destruction while armed.
 template <typename T>
 struct pop_back_guard {
@@ -239612,6 +241355,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   }
   if constexpr (details::deserialize_in_place<T>) {
     for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       auto &slot = concepts::emplace_one(out);
       // An error or an exception (a user tag_invoke may throw) must not leave
       // a partially deserialized element behind.
@@ -239623,6 +241369,9 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     for (auto v : arr) {
       // Deserialize into a temporary first: an error or an exception (a user
       // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
       if (auto const err = v.get<value_type>(temp); err) {
         return err;
@@ -242753,6 +244502,7 @@ namespace ondemand {
 simdjson_inline document_reference::document_reference() noexcept : doc{nullptr} {}
 simdjson_inline document_reference::document_reference(document &d) noexcept : doc(&d) {}
 simdjson_inline void document_reference::rewind() noexcept { doc->rewind(); }
+simdjson_warn_unused simdjson_inline error_code document_reference::validate() noexcept { return doc->validate(); }
 simdjson_inline simdjson_result<array> document_reference::get_array() & noexcept { return doc->get_array(); }
 simdjson_inline simdjson_result<object> document_reference::get_object() & noexcept { return doc->get_object(); }
 /**
@@ -242916,6 +244666,10 @@ simdjson_inline error_code simdjson_result<rvv_vls::ondemand::document_reference
   if (error()) { return error(); }
   first.rewind();
   return SUCCESS;
+}
+simdjson_warn_unused simdjson_inline error_code simdjson_result<rvv_vls::ondemand::document_reference>::validate() noexcept {
+  if (error()) { return error(); }
+  return first.validate();
 }
 simdjson_inline simdjson_result<rvv_vls::ondemand::array_iterator> simdjson_result<rvv_vls::ondemand::document_reference>::begin() & noexcept {
   if (error()) { return error(); }
@@ -243367,6 +245121,39 @@ simdjson_inline document_stream::document_stream() noexcept
     , use_thread(false)
     #endif
 {
+}
+
+simdjson_inline document_stream::document_stream(document_stream &&other) noexcept
+  : document_stream() {
+  *this = std::move(other);
+}
+
+simdjson_inline document_stream &document_stream::operator=(document_stream &&other) noexcept {
+  if (this == &other) { return *this; }
+  #ifdef SIMDJSON_THREADS_ENABLED
+  // The stage 1 thread reads the fields of its stream and writes its
+  // stage1_thread_parser and stage1_thread_error: stop ours and let the
+  // pending batch of the other stream complete before touching either.
+  worker.reset();
+  if (other.worker) { other.worker->finish(); }
+  #endif
+  parser = other.parser;
+  buf = other.buf;
+  len = other.len;
+  batch_size = other.batch_size;
+  allow_comma_separated = other.allow_comma_separated;
+  format = other.format;
+  doc = std::move(other.doc);
+  error = other.error;
+  batch_start = other.batch_start;
+  doc_index = other.doc_index;
+  #ifdef SIMDJSON_THREADS_ENABLED
+  use_thread = other.use_thread;
+  stage1_thread_error = other.stage1_thread_error;
+  worker = std::move(other.worker);
+  stage1_thread_parser = std::move(other.stage1_thread_parser);
+  #endif
+  return *this;
 }
 
 simdjson_inline document_stream::~document_stream() noexcept
@@ -244419,28 +246206,133 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(dept
 
 SIMDJSON_POP_DISABLE_WARNINGS
 
-// Tells whether a backslash occurs in the len bytes at src, eight bytes at a time. It may
-// read up to seven bytes past them: the document is followed by its padding.
-simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+// Tells whether a backslash occurs in the len bytes at src. The kernels with vector
+// registers look at a whole register at a time and may read up to a register past the
+// string, inside the padding.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::true_type) noexcept {
+  constexpr size_t STEP = BQ::BYTES_PROCESSED;
+  uint8_t scratch[STEP];
+  for (; len > STEP; src += STEP, len -= STEP) {
+    if (BQ{}.copy_and_find(src, scratch).bs_bits) { return true; }
+  }
+  const uint64_t bs_bits = uint64_t(BQ{}.copy_and_find(src, scratch).bs_bits);
+  return (len < 64 ? bs_bits & ((uint64_t(1) << len) - 1) : bs_bits) != 0;
+}
+
+// Without vector registers, the bytes are read sixteen at a time, up to fifteen bytes past
+// the string. Most strings are short, so they take no loop iteration, whatever their length.
+template <typename BQ>
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len, std::false_type) noexcept {
   constexpr uint64_t ONES = 0x0101010101010101;
   constexpr uint64_t HIGHS = 0x8080808080808080;
   constexpr uint64_t BACKSLASHES = 0x5C5C5C5C5C5C5C5C;
-  // The mask is copied from this table, so that its first len bytes are set whatever the
-  // endianness.
-  static constexpr uint8_t KEEP[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  uint64_t word;
-  for (; len >= 8; src += 8, len -= 8) {
-    std::memcpy(&word, src, sizeof(word));
-    word ^= BACKSLASHES;
-    if ((word - ONES) & ~word & HIGHS) { return true; }
+  // The masks are copied from this table, so that their first len bytes are set whatever
+  // the endianness.
+  static constexpr uint8_t KEEP[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint64_t lo, hi;
+  for (; len > 16; src += 16, len -= 16) {
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + 8, sizeof(hi));
+    lo ^= BACKSLASHES;
+    hi ^= BACKSLASHES;
+    if ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) { return true; }
   }
-  uint64_t keep;
-  std::memcpy(&keep, KEEP + 8 - len, sizeof(keep));
-  std::memcpy(&word, src, sizeof(word));
-  word = (word ^ BACKSLASHES) | ~keep;
-  return ((word - ONES) & ~word & HIGHS) != 0;
+  uint64_t keep_lo, keep_hi;
+  std::memcpy(&keep_lo, KEEP + 16 - len, sizeof(keep_lo));
+  std::memcpy(&keep_hi, KEEP + 24 - len, sizeof(keep_hi));
+  std::memcpy(&lo, src, sizeof(lo));
+  std::memcpy(&hi, src + 8, sizeof(hi));
+  lo = (lo ^ BACKSLASHES) | ~keep_lo;
+  hi = (hi ^ BACKSLASHES) | ~keep_hi;
+  return ((((lo - ONES) & ~lo) | ((hi - ONES) & ~hi)) & HIGHS) != 0;
 }
 
+simdjson_inline bool json_iterator::has_backslash(const uint8_t *src, size_t len) noexcept {
+  constexpr size_t STEP = backslash_and_quote::BYTES_PROCESSED;
+  return has_backslash<backslash_and_quote>(src, len, std::integral_constant<bool, STEP >= 16 && STEP <= 64>());
+}
+
+// Counts the decimal digits at p. It may read up to seven bytes past them.
+simdjson_inline size_t json_iterator::count_digits(const uint8_t *p) noexcept {
+  size_t n = 0;
+#if SIMDJSON_SWAR_NUMBER_PARSING
+  for (;; n += 8) {
+    uint64_t val;
+    std::memcpy(&val, p + n, sizeof(val));
+    const uint64_t non_digits = numberparsing::mark_non_digits(val);
+    if (non_digits) { return n + size_t(trailing_zeroes(non_digits)) / 8; }
+  }
+#else
+  while (numberparsing::is_digit(p[n])) { n++; }
+  return n;
+#endif
+}
+
+// Checks a number as get_double() does, without computing its value when the value is
+// certainly finite: at most 300 integer digits without an exponent, or at most 200 with an
+// exponent of at most two digits, stay below 1e300. Anything else goes to the full parser.
+simdjson_inline error_code json_iterator::validate_number(const uint8_t *src) noexcept {
+  const uint8_t *p = src + (*src == '-');
+  const size_t integer_digits = count_digits(p);
+  if (integer_digits == 0 || integer_digits > 300 || (*p == '0' && integer_digits > 1)) { goto full; }
+  p += integer_digits;
+  if (*p == '.') {
+    p++;
+    const size_t fraction_digits = count_digits(p);
+    if (fraction_digits == 0) { return NUMBER_ERROR; }
+    p += fraction_digits;
+  }
+  if ((*p | 0x20) == 'e') {
+    p++;
+    p += (*p == '-' || *p == '+');
+    const size_t exponent_digits = count_digits(p);
+    if (exponent_digits == 0) { return NUMBER_ERROR; }
+    if (exponent_digits > 2 || integer_digits > 200) { goto full; }
+    p += exponent_digits;
+  }
+  return jsoncharutils::is_not_structural_or_whitespace(*p) ? NUMBER_ERROR : SUCCESS;
+full:
+  return numberparsing::parse_double(src).error() ? NUMBER_ERROR : SUCCESS;
+}
+
+// Checks a value that is neither a container nor a string. When it is the last token, the
+// document was cut short.
+simdjson_inline error_code json_iterator::validate_scalar(const uint8_t *src, bool last) noexcept {
+  switch (*src) {
+    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': case 'i': case 'I':
+#endif
+      break;
+    default:
+      return TAPE_ERROR;
+  }
+  // The scalar is not the last token, so the parsers read inside the document.
+  if (last) { return INCOMPLETE_ARRAY_OR_OBJECT; }
+  switch (*src) {
+    case 't': return atomparsing::is_valid_true_atom(src) ? SUCCESS : T_ATOM_ERROR;
+    case 'f': return atomparsing::is_valid_false_atom(src) ? SUCCESS : F_ATOM_ERROR;
+    case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      return atomparsing::is_valid_null_atom(src) || atomparsing::is_valid_nan_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#else
+      return atomparsing::is_valid_null_atom(src) ? SUCCESS : N_ATOM_ERROR;
+#endif
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N': return atomparsing::is_valid_nan_atom(src) ? SUCCESS : TAPE_ERROR;
+    case 'i': case 'I': return atomparsing::is_valid_inf_atom(src) ? SUCCESS : TAPE_ERROR;
+#endif
+    default:
+      return validate_number(src);
+  }
+}
+
+// The walk follows the DOM tape builder: values inside objects and inside arrays are
+// dispatched from separate places, and the kind of the enclosing container is read only
+// when a container closes.
 simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_container() noexcept {
   const uint8_t *const json = token.buf;
   token_position pos = token.position();
@@ -244463,20 +246355,47 @@ simdjson_warn_unused simdjson_never_inline error_code json_iterator::validate_co
     c = json[index]; \
   } while (0)
 
-  SIMDJSON_VALIDATE_NEXT();
-  goto container_start;
+// A string is valid once stage 1 has accepted the document, unless it holds an escape. The
+// next token bounds it.
+#define SIMDJSON_VALIDATE_STRING() \
+  do { \
+    if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; } \
+    if (has_backslash(json + index + 1, *pos - index - 1)) { \
+      uint8_t *dst = _string_buf_loc; \
+      if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; } \
+    } \
+  } while (0)
 
-value:
-  switch (c) {
-    case '{': case '[': goto container_start;
-    case '"': goto scalar_string;
-    default: goto scalar;
+// As in DOM, an empty container does not count toward the maximal depth.
+#define SIMDJSON_VALIDATE_VALUE() \
+  do { \
+    SIMDJSON_VALIDATE_NEXT(); \
+    switch (c) { \
+      case '{': \
+        if (pos != end && json[*pos] == '}') { pos++; break; } \
+        goto object_begin; \
+      case '[': \
+        if (pos != end && json[*pos] == ']') { pos++; break; } \
+        goto array_begin; \
+      case '"': \
+        SIMDJSON_VALIDATE_STRING(); \
+        break; \
+      default: \
+        SIMDJSON_TRY(validate_scalar(json + index, pos == end)); \
+        break; \
+    } \
+  } while (0)
+
+  index = *pos++;
+  c = json[index];
+  if (pos != end && json[*pos] == c + 2) {
+    pos++;
+    goto document_end;
   }
+  if (c == '[') { goto array_begin; }
 
-container_start:
-  // As in DOM, an empty container does not count toward the maximal depth. Its bit may then
-  // be at max_depth, which the stack has room for.
-  if (++depth >= max_depth && (pos == end || json[*pos] != c + 2)) { return DEPTH_ERROR; }
+object_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
   // The bits move once: the next time this depth is reached, the heap holds the current
   // bits and the fixed stack holds stale ones.
   if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
@@ -244485,81 +246404,53 @@ container_start:
     std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
     is_array = heap_stack.get();
   }
-  if (c == '[') {
-    is_array[depth / 64] |= uint64_t(1) << (depth % 64);
-    SIMDJSON_VALIDATE_NEXT();
-    if (c == ']') { goto container_end; }
-    goto value;
-  }
   is_array[depth / 64] &= ~(uint64_t(1) << (depth % 64));
   SIMDJSON_VALIDATE_NEXT();
-  if (c == '}') { goto container_end; }
-  goto key;
-
-key:
   if (c != '"') { return TAPE_ERROR; }
-  // A string is valid once stage 1 has accepted the document, unless it holds an escape.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
+  SIMDJSON_VALIDATE_STRING();
+
+object_field:
   SIMDJSON_VALIDATE_NEXT();
   if (c != ':') { return TAPE_ERROR; }
-  SIMDJSON_VALIDATE_NEXT();
-  goto value;
+  SIMDJSON_VALIDATE_VALUE();
 
-scalar_string:
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  if (has_backslash(json + index + 1, *pos - index - 1)) {
-    uint8_t *dst = _string_buf_loc;
-    if (!parser->implementation->parse_string(json + index + 1, dst, false)) { return STRING_ERROR; }
-  }
-  goto value_end;
-
-scalar:
-  switch (c) {
-    case 't': case 'f': case 'n': case '-': case '0': case '1': case '2': case '3': case '4':
-    case '5': case '6': case '7': case '8': case '9':
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': case 'i': case 'I':
-#endif
-      break;
-    default:
-      return TAPE_ERROR;
-  }
-  // The scalar is not the last token, so the parsers read inside the document.
-  if (pos == end) { return INCOMPLETE_ARRAY_OR_OBJECT; }
-  switch (c) {
-    case 't': if (!atomparsing::is_valid_true_atom(json + index)) { return T_ATOM_ERROR; } break;
-    case 'f': if (!atomparsing::is_valid_false_atom(json + index)) { return F_ATOM_ERROR; } break;
-    case 'n':
-#if SIMDJSON_ENABLE_NAN_INF
-      if (!atomparsing::is_valid_null_atom(json + index) && !atomparsing::is_valid_nan_atom(json + index)) { return N_ATOM_ERROR; }
-#else
-      if (!atomparsing::is_valid_null_atom(json + index)) { return N_ATOM_ERROR; }
-#endif
-      break;
-#if SIMDJSON_ENABLE_NAN_INF
-    case 'N': if (!atomparsing::is_valid_nan_atom(json + index)) { return TAPE_ERROR; } break;
-    case 'i': case 'I': if (!atomparsing::is_valid_inf_atom(json + index)) { return TAPE_ERROR; } break;
-#endif
-    default:
-      if (numberparsing::parse_double(json + index).error()) { return NUMBER_ERROR; }
-      break;
-  }
-
-value_end:
+object_continue:
   SIMDJSON_VALIDATE_NEXT();
   if (c == ',') {
     SIMDJSON_VALIDATE_NEXT();
-    if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto value; }
-    goto key;
+    if (c != '"') { return TAPE_ERROR; }
+    SIMDJSON_VALIDATE_STRING();
+    goto object_field;
   }
-  if (c != (is_array[depth / 64] & (uint64_t(1) << (depth % 64)) ? ']' : '}')) { return TAPE_ERROR; }
+  if (c != '}') { return TAPE_ERROR; }
 
-container_end:
-  if (--depth > 0) { goto value_end; }
+scope_end:
+  if (--depth == 0) { goto document_end; }
+  if (is_array[depth / 64] & (uint64_t(1) << (depth % 64))) { goto array_continue; }
+  goto object_continue;
+
+array_begin:
+  if (++depth >= max_depth) { return DEPTH_ERROR; }
+  if (depth == sizeof(fixed_stack) * 8 && !heap_stack) {
+    heap_stack.reset(new (std::nothrow) uint64_t[max_depth / 64 + 1]());
+    if (!heap_stack) { return MEMALLOC; }
+    std::memcpy(heap_stack.get(), fixed_stack, sizeof(fixed_stack));
+    is_array = heap_stack.get();
+  }
+  is_array[depth / 64] |= uint64_t(1) << (depth % 64);
+
+array_value:
+  SIMDJSON_VALIDATE_VALUE();
+
+array_continue:
+  SIMDJSON_VALIDATE_NEXT();
+  if (c == ',') { goto array_value; }
+  if (c != ']') { return TAPE_ERROR; }
+  goto scope_end;
+
+document_end:
+#undef SIMDJSON_VALIDATE_VALUE
+#undef SIMDJSON_VALIDATE_STRING
 #undef SIMDJSON_VALIDATE_NEXT
   if (!streaming() && pos != end) { return TRAILING_CONTENT; }
   return SUCCESS;
@@ -248013,15 +249904,24 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_raw_json_string().get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
@@ -248175,15 +250075,24 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   raw_json_string raw;
   SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
   return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
@@ -249915,10 +251824,18 @@ static constexpr convert::internal::to_adaptor<> from{};
 
 #include <cstdint>
 #include <cstring>
+#include <concepts>
+#include <deque>
 #include <limits>
+#include <list>
+#include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
+#ifdef __cpp_lib_inplace_vector
+#include <inplace_vector>
+#endif
 
 namespace simdjson {
 namespace internal {
@@ -250260,34 +252177,99 @@ simdjson_inline error_code parse_string_token(const uint8_t *&p, const uint8_t *
   return parse_escaped_string_body(p, start, stop, end, out);
 }
 
+// The standard containers that the array parsers below fill. Other types,
+// including types derived from these, may have their own deserializer and go
+// through On Demand.
+template <typename V> struct is_direct_sequence : std::false_type {};
+template <typename E, typename A> struct is_direct_sequence<std::vector<E, A>> : std::true_type {};
+template <typename E, typename A> struct is_direct_sequence<std::deque<E, A>> : std::true_type {};
+template <typename E, typename A> struct is_direct_sequence<std::list<E, A>> : std::true_type {};
+#ifdef __cpp_lib_inplace_vector
+template <typename E, size_t N> struct is_direct_sequence<std::inplace_vector<E, N>> : std::true_type {};
+#endif
+
+template <typename V> struct is_inplace_vector : std::false_type {};
+#ifdef __cpp_lib_inplace_vector
+template <typename E, size_t N> struct is_inplace_vector<std::inplace_vector<E, N>> : std::true_type {};
+#endif
+
+template <typename V> struct is_direct_set : std::false_type {};
+template <typename E, typename C, typename A> struct is_direct_set<std::set<E, C, A>> : std::true_type {};
+template <typename E, typename C, typename A> struct is_direct_set<std::multiset<E, C, A>> : std::true_type {};
+template <typename E, typename H, typename K, typename A> struct is_direct_set<std::unordered_set<E, H, K, A>> : std::true_type {};
+template <typename E, typename H, typename K, typename A> struct is_direct_set<std::unordered_multiset<E, H, K, A>> : std::true_type {};
+
+template <typename V, typename E>
+concept appendable_container_of =
+    (is_direct_sequence<V>::value || is_direct_set<V>::value) && std::same_as<typename V::value_type, E>;
+
+// A std::inplace_vector that is full makes the parsers below fall back to On
+// Demand, which reports CAPACITY.
+template <typename V>
+simdjson_inline bool is_full(const V &out) noexcept {
+  if constexpr (is_inplace_vector<V>::value) {
+    return out.size() >= out.max_size();
+  } else {
+    (void)out;
+    return false;
+  }
+}
+
+// Inserts as On Demand does: at the back of a sequence, with emplace into a set.
+template <typename V, typename... Args>
+simdjson_inline void append_one(V &out, Args &&...args) {
+  if constexpr (is_direct_set<V>::value) {
+    out.emplace(std::forward<Args>(args)...);
+  } else {
+    out.emplace_back(std::forward<Args>(args)...);
+  }
+}
+
+template <typename V> struct is_std_vector : std::false_type {};
+template <typename E, typename A> struct is_std_vector<std::vector<E, A>> : std::true_type {};
+
 // Appends the JSON string token at p to out. A plain ASCII string is
 // constructed in place.
-simdjson_inline error_code append_string_token(const uint8_t *&p, const uint8_t *end, std::vector<std::string> &out) {
+template <typename V>
+simdjson_inline error_code append_string_token(const uint8_t *&p, const uint8_t *end, V &out) {
   if (p >= end || *p != '"') { return UNINITIALIZED; }
   const uint8_t *start = p + 1;
   const uint8_t *stop = find_string_stop<true>(start, end);
   if (simdjson_likely(stop < end && *stop == '"')) {
-    out.emplace_back(reinterpret_cast<const char *>(start), size_t(stop - start));
+    append_one(out, reinterpret_cast<const char *>(start), size_t(stop - start));
     p = stop + 1;
     return SUCCESS;
   }
-  out.emplace_back();
-  return parse_escaped_string_body(p, start, stop, end, out.back());
+  if constexpr (is_direct_set<V>::value) {
+    std::string value;
+    error_code err = parse_escaped_string_body(p, start, stop, end, value);
+    if (simdjson_likely(err == SUCCESS)) { append_one(out, std::move(value)); }
+    return err;
+  } else {
+    out.emplace_back();
+    return parse_escaped_string_body(p, start, stop, end, out.back());
+  }
 }
 
 // Containers are sized from the first element, which can underestimate the
 // width of the others by a lot (["", "<long string>"]). The reservation is
 // capped at four times the input size and trimmed when it is mostly unused.
+// Only std::vector reserves: std::inplace_vector::reserve throws beyond its
+// capacity, and std::deque and std::list have no reserve.
 template <typename V>
 simdjson_inline void reserve_from_first(V &out, size_t rest, size_t stride) {
-  const size_t estimate = rest / stride + 2;
-  const size_t limit = 4 * rest / sizeof(typename V::value_type) + 2;
-  out.reserve(estimate < limit ? estimate : limit);
+  if constexpr (is_std_vector<V>::value) {
+    const size_t estimate = rest / stride + 2;
+    const size_t limit = 4 * rest / sizeof(typename V::value_type) + 2;
+    out.reserve(estimate < limit ? estimate : limit);
+  }
 }
 
 template <typename V>
 simdjson_inline void trim_reservation(V &out) {
-  if (out.capacity() / 2 > out.size() + 16) { out.shrink_to_fit(); }
+  if constexpr (is_std_vector<V>::value) {
+    if (out.capacity() / 2 > out.size() + 16) { out.shrink_to_fit(); }
+  }
 }
 
 template <>
@@ -250302,8 +252284,9 @@ simdjson_inline error_code parse_document<std::string>(const uint8_t *buf, size_
 }
 
 // Array of strings. Same fallback rules as parse_string_token.
-template <>
-simdjson_inline error_code parse_document<std::vector<std::string>>(const uint8_t *buf, size_t len, std::vector<std::string> &out) {
+template <typename V>
+  requires appendable_container_of<V, std::string>
+simdjson_inline error_code parse_document(const uint8_t *buf, size_t len, V &out) {
   const uint8_t *p = buf;
   const uint8_t *end = buf + len;
   if (!skip_ws(p, end)) { return UNINITIALIZED; }
@@ -250322,7 +252305,8 @@ simdjson_inline error_code parse_document<std::vector<std::string>>(const uint8_
     std::string first;
     if (parse_string_token(p, end, first) != SUCCESS) { return UNINITIALIZED; }
     reserve_from_first(out, size_t(end - tok), size_t(p - tok) + 1); // string plus comma
-    out.push_back(std::move(first));
+    if (is_full(out)) { return UNINITIALIZED; }
+    append_one(out, std::move(first));
   }
   for (;;) {
     if (!skip_ws(p, end) || p >= end) { out.clear(); return UNINITIALIZED; }
@@ -250335,7 +252319,7 @@ simdjson_inline error_code parse_document<std::vector<std::string>>(const uint8_
     if (*p != ',') { out.clear(); return UNINITIALIZED; }
     p++;
     if (!skip_ws(p, end)) { out.clear(); return UNINITIALIZED; }
-    if (append_string_token(p, end, out) != SUCCESS) { out.clear(); return UNINITIALIZED; }
+    if (is_full(out) || append_string_token(p, end, out) != SUCCESS) { out.clear(); return UNINITIALIZED; }
   }
 }
 
@@ -250401,7 +252385,9 @@ simdjson_inline error_code parse_double_padded(const uint8_t *&p, double &out) n
 // Array of doubles. Needs SIMDJSON_PADDING readable bytes after len: numbers
 // are read with parse_double_padded, and requiring the last non-space byte to
 // be the closing bracket bounds every number scan.
-simdjson_inline error_code parse_padded_document(const uint8_t *buf, size_t len, std::vector<double> &out) {
+template <typename V>
+  requires appendable_container_of<V, double>
+simdjson_inline error_code parse_padded_document(const uint8_t *buf, size_t len, V &out) {
   const uint8_t *p = buf;
   const uint8_t *end = buf + len;
   if (!skip_ws(p, end)) { return UNINITIALIZED; }
@@ -250428,7 +252414,8 @@ simdjson_inline error_code parse_padded_document(const uint8_t *buf, size_t len,
       reserve_from_first(out, size_t(end - tok), size_t(p - tok) + 1);
       reserved = true;
     }
-    out.push_back(v);
+    if (is_full(out)) { out.clear(); return UNINITIALIZED; }
+    append_one(out, v);
     if (*p != ',') {
       if (!skip_ws(p, end)) { out.clear(); return UNINITIALIZED; }
       if (*p == ']') {
@@ -250505,7 +252492,8 @@ inline simdjson_result<T> auto_parser<parser_type>::result() & noexcept(is_nothr
   // "not that shape"; fall back to the full ondemand parser.
   if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t> ||
                 std::is_same_v<T, bool> ||
-                std::is_same_v<T, std::string> || std::is_same_v<T, std::vector<std::string>>) {
+                std::is_same_v<T, std::string> ||
+                simdjson::internal::direct::appendable_container_of<T, std::string>) {
     if (m_direct_buf != nullptr) {
       T direct_value{};
       error_code direct_error = simdjson::internal::direct::parse_document(
@@ -250517,7 +252505,7 @@ inline simdjson_result<T> auto_parser<parser_type>::result() & noexcept(is_nothr
         return direct_error;
       }
     }
-  } else if constexpr (std::is_same_v<T, std::vector<double>>) {
+  } else if constexpr (simdjson::internal::direct::appendable_container_of<T, double>) {
     // The number parser reads ahead, so this needs the padding On Demand needs.
     if (m_direct_buf != nullptr && m_direct_cap >= m_direct_len + SIMDJSON_PADDING) {
       T direct_value{};
