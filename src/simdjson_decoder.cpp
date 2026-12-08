@@ -527,6 +527,19 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
                 break;
             }
 
+            if (UNEXPECTED(json_object.size() == 0xFFFFFF)) {
+                /* Support objects that contains more that 0xFFFFFF elements */
+                zend_array *arr = simdjson_init_mixed_array(return_value, 0xFFFFFF);
+                for (simdjson::dom::key_value_pair field : json_object) {
+                    zval array_element;
+                    simdjson_create_array(parser, field.value, &array_element);
+                    zend_string *key = simdjson_string_init(field.key.data(), field.key.size());
+                    zend_symtable_update(arr, key, &array_element);
+                    zend_string_release_ex(key, 0);
+                }
+                break;
+            }
+
             HashTable *ht = simdjson_init_mixed_array(return_value, json_object.size());
 
             for (simdjson::dom::key_value_pair field : json_object) {
