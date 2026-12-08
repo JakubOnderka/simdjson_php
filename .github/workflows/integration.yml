@@ -63,6 +63,57 @@ jobs:
           NO_INTERACTION: "true"
         run: make test TESTS="-m --show-diff -j$(nproc)"
 
+  ubuntu-asan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version:
+          - "8.4.27"
+          - "8.6.0"
+
+    name: PHP ${{ matrix.php-version }} ASan + UBSan
+
+    env:
+      CFLAGS: "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined"
+      CXXFLAGS: "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined"
+      LDFLAGS: "-fsanitize=address,undefined"
+      ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+      USE_ZEND_ALLOC: "0"
+      NO_INTERACTION: "true"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl gcc g++ make autoconf pkg-config
+
+      - name: Build PHP
+        run: |
+          mkdir /tmp/php
+          cd /tmp/php
+
+          curl -fL https://www.php.net/distributions/php-${{ matrix.php-version }}.tar.xz |
+            tar --strip-components=1 -xJf -
+
+          ./configure --enable-debug --disable-all --enable-cli
+          make -j$(nproc)
+          sudo make install
+
+      - name: Build extension
+        run: |
+          phpize
+          ./configure
+          make -j$(nproc)
+
+      - name: Run tests
+        run: make test TESTS="--show-diff -j2 -q"
+
   ubuntu-no-simd-encoder:
     runs-on: ubuntu-latest
     name: PHP 8.5 Encoder without SIMD
