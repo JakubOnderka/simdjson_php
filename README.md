@@ -25,7 +25,8 @@ Additionally, simdjson_php reduces memory usage compared to `json_decode()`. For
 
 * PHP 8.0+ (PHP 8.2+ recommended for maximum performance)
 * g++ (version 7 or better) or clang++ (version 6 or better)
-* A 64-bit system with a command-line shell (e.g., Linux, macOS, FreeBSD)
+* A 64-bit PHP build on a system with a command-line shell (e.g., Linux, macOS, FreeBSD).
+  32-bit PHP builds are not supported.
 
 ## Compilation Instructions for Linux
 
