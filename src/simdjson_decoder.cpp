@@ -445,12 +445,6 @@ static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const c
 }
 
 static zend_always_inline void simdjson_set_zval_to_int64(zval *zv, int64_t value) {
-#if SIZEOF_ZEND_LONG < 8
-    if (value != (zend_long)value) {
-        ZVAL_DOUBLE(zv, value);
-        return;
-    }
-#endif
     ZVAL_LONG(zv, value);
 }
 

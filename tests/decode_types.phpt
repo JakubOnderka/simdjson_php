@@ -6,7 +6,7 @@ if (PHP_VERSION_ID < 70100) echo "skip php 7.1+ required for empty string proper
 ?>
 --FILE--
 <?php
-// Test all types that work both on 32-bit and 64-bit PECL builds.
+// Test all supported decoded types on 64-bit PHP builds.
 $json = '[{}, {"":"b"}, "", "x", 0, -1, 0.5, null, false, true, []]';
 $value = \simdjson_decode($json, false);
 var_dump($value);

@@ -36,6 +36,10 @@
 #include "Zend/zend.h"
 #include "Zend/zend_portability.h"
 
+#if SIZEOF_ZEND_LONG < 8
+#error "simdjson requires a 64-bit PHP build"
+#endif
+
 /*
  * All code in this header file should be changed to go within BEGIN_EXTERN_C/END_EXTERN_C macros
  * (both header definitions, and C++ declarations, including function implementations),
