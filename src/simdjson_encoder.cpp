@@ -657,14 +657,14 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
                 if ((prop_info->flags & ZEND_ACC_VIRTUAL) && !prop_info->hooks[ZEND_PROPERTY_HOOK_GET]) {
                     continue;
                 }
-                zend_read_property_ex(prop_info->ce, Z_OBJ_P(val), prop_info->name, /* silent */ true, &tmp);
+                zval *value = zend_read_property_ex(prop_info->ce, Z_OBJ_P(val), prop_info->name, /* silent */ true, &tmp);
                 if (EG(exception)) {
                     SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
                     simdjson_release_properties(myht);
                     zval_ptr_dtor(&tmp);
                     return FAILURE;
                 }
-                data = &tmp;
+                data = value;
             }
 #endif
 
