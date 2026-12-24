@@ -268,36 +268,19 @@ static zend_always_inline Bucket *simdjson_hash_str_find_bucket(const HashTable 
 	return NULL;
 }
 
-static zend_always_inline void simdjson_dedup_key_strings_release(const HashTable *ht) {
-    ZEND_ASSERT(ht->nNumUsed > 0);
-    Bucket *p = ht->arData;
-    Bucket *end = p + ht->nNumUsed;
-    do {
-        ZEND_ASSERT(!ZSTR_IS_INTERNED(p->key));
-        if (GC_DELREF(p->key) == 0) {
-            ZEND_ASSERT(!(GC_FLAGS(p->key) & IS_STR_PERSISTENT));
-            efree(p->key);
+static void simdjson_dedup_cache_release(simdjson_php_parser *parser) {
+    for (uint32_t i = 0; i < SIMDJSON_DEDUP_CACHE_SIZE; i++) {
+        zend_string *key = parser->dedup_cache[i].key;
+        if (key != NULL) {
+            ZEND_ASSERT(!ZSTR_IS_INTERNED(key));
+            ZEND_ASSERT(!(GC_FLAGS(key) & IS_STR_PERSISTENT));
+            if (GC_DELREF(key) == 0) {
+                efree(key);
+            }
+            parser->dedup_cache[i].key = NULL;
         }
-    } while (++p != end);
-}
-
-static zend_always_inline void simdjson_dedup_key_strings_init(HashTable *ht, const char* dedup_key_strings_data) {
-    if (UNEXPECTED(ht->nTableSize == 0)) {
-        // zend_hash_init
-        ht->nNumUsed = 0;
-        ht->nTableSize = SIMDJSON_DEDUP_STRING_COUNT;
-        // zend_hash_real_init_mixed
-        ht->nTableMask = HT_SIZE_TO_MASK(SIMDJSON_DEDUP_STRING_COUNT);
-        HT_SET_DATA_ADDR(ht, dedup_key_strings_data);
-        HT_HASH_RESET(ht);
-    } else if (ht->nNumUsed > SIMDJSON_DEDUP_STRING_COUNT / 2) {
-        // more than half of hash table is already full before decoding new structure, so we will make space for new keys
-        // by removing old keys
-        simdjson_dedup_key_strings_release(ht);
-        ZEND_ASSERT(ht->nTableMask == HT_SIZE_TO_MASK(SIMDJSON_DEDUP_STRING_COUNT));
-        HT_HASH_RESET(ht);
-        ht->nNumUsed = 0;
     }
+    parser->dedup_used = 0;
 }
 
 /*
@@ -305,43 +288,41 @@ static zend_always_inline void simdjson_dedup_key_strings_init(HashTable *ht, co
  * This method check if key was already used in same JSON document and returns a reference or allocate new string if
  * is unique
  */
-static zend_always_inline zend_string* simdjson_dedup_key(HashTable *ht, const char *str, size_t len, zend_ulong h) {
-    uint32_t nIndex;
-    uint32_t idx;
-    Bucket *p;
+static zend_always_inline zend_string* simdjson_dedup_key(simdjson_php_parser *parser, const char *str, size_t len, zend_ulong h) {
     zend_string *key;
+    uint32_t idx;
 
     // Maximum string length that we deduplicate is 64 bytes
     if (UNEXPECTED(len > SIMDJSON_MAX_DEDUP_LENGTH)) {
         goto init_new_string;
     }
 
-    // This should make computation faster, as we know array size
-    ZEND_ASSERT(ht != NULL);
-    ZEND_ASSERT(ht->nTableMask == HT_SIZE_TO_MASK(SIMDJSON_DEDUP_STRING_COUNT));
-    ZEND_ASSERT(len != 0);
+    // Probe even when the cache is full, so that keys already in the cache keep
+    // sharing one string. With at most SIMDJSON_DEDUP_STRING_COUNT entries in
+    // SIMDJSON_DEDUP_CACHE_SIZE slots there is always an empty slot to stop at.
+    idx = (uint32_t) h & (SIMDJSON_DEDUP_CACHE_SIZE - 1);
+    while (EXPECTED((key = parser->dedup_cache[idx].key) != NULL)) {
+        if (parser->dedup_cache[idx].h == h && zend_string_equals_cstr(key, str, len)) { // Key already exists, reuse
+            GC_ADDREF(key); // raise reference counter by one
+            return key;
+        }
+        idx = (idx + 1) & (SIMDJSON_DEDUP_CACHE_SIZE - 1);
+    }
 
-    p = simdjson_hash_str_find_bucket(ht, str, len, h);
-    if (p) { // Key already exists, reuse
-        GC_ADDREF(p->key); // raise reference counter by one
-        return p->key;
-    } else if (UNEXPECTED(ht->nNumUsed >= SIMDJSON_DEDUP_STRING_COUNT)) { // hashtable is full
+    if (UNEXPECTED(parser->dedup_used >= SIMDJSON_DEDUP_STRING_COUNT)) { // cache is full, new unique keys are not cached
 init_new_string:
-        key = simdjson_string_init(str, len); // always return new string if hashtable is full
+        key = simdjson_string_init(str, len); // always return new string if cache is full
         ZSTR_H(key) = h; // set hash to zend_string
         return key;
-    } else {
-        idx = ht->nNumUsed++;
-        p = ht->arData + idx;
-        p->key = simdjson_string_init(str, len); // initialize new string for key
-        GC_SET_REFCOUNT(p->key, 2);
-        p->h = ZSTR_H(p->key) = h;
-        //ZVAL_NULL(&p->val); // we dont need set value to null, as we don't use it and destructor is set to NULL
-        nIndex = h | /* ht->nTableMask */ HT_SIZE_TO_MASK(SIMDJSON_DEDUP_STRING_COUNT);
-        Z_NEXT(p->val) = HT_HASH(ht, nIndex);
-        HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(idx);
-        return p->key;
     }
+
+    key = simdjson_string_init(str, len); // initialize new string for key
+    GC_SET_REFCOUNT(key, 2); // one reference for cache, one for caller
+    ZSTR_H(key) = h;
+    parser->dedup_cache[idx].h = h;
+    parser->dedup_cache[idx].key = key;
+    parser->dedup_used++;
+    return key;
 }
 
 /**
@@ -351,7 +332,7 @@ init_new_string:
  *  - initialized array as zend_hash_real_init_mixed
  *  - exact size must be known in advance
  */
-static zend_always_inline void simdjson_hash_str_add_or_update(HashTable *ht, const char *str, size_t len, zval *pData, HashTable *dedup_key_strings) {
+static zend_always_inline void simdjson_hash_str_add_or_update(HashTable *ht, const char *str, size_t len, zval *pData, simdjson_php_parser *parser) {
     uint32_t nIndex;
     uint32_t idx;
     Bucket *p;
@@ -378,7 +359,7 @@ static zend_always_inline void simdjson_hash_str_add_or_update(HashTable *ht, co
         idx = ht->nNumUsed++;
         ht->nNumOfElements++;
         p = ht->arData + idx;
-        p->key = simdjson_dedup_key(dedup_key_strings, str, len, h); // initialize new string for key
+        p->key = simdjson_dedup_key(parser, str, len, h); // initialize new string for key
         p->h = h;
         HT_FLAGS(ht) &= ~HASH_FLAG_STATIC_KEYS;
         ZVAL_COPY_VALUE(&p->val, pData);
@@ -389,7 +370,7 @@ static zend_always_inline void simdjson_hash_str_add_or_update(HashTable *ht, co
 }
 #endif // PHP_VERSION_ID >= 80200
 
-static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const char *buf, size_t len, zval *value, HashTable *dedup_key_strings) {
+static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const char *buf, size_t len, zval *value, simdjson_php_parser *parser) {
 #if PHP_VERSION_ID >= 80200
     zend_ulong idx;
     if (UNEXPECTED(ZEND_HANDLE_NUMERIC_STR(buf, len, idx))) {
@@ -400,7 +381,7 @@ static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)buf[0]) : ZSTR_EMPTY_ALLOC();
         zend_hash_update(ht, key, value);
     } else {
-        simdjson_hash_str_add_or_update(ht, buf, len, value, dedup_key_strings);
+        simdjson_hash_str_add_or_update(ht, buf, len, value, parser);
     }
 #else
     if (len <= 1) {
@@ -424,14 +405,14 @@ static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const
   * - Implements version-specific optimizations for PHP 8.3+ and 8.2+
   * - Handles string deduplication for short keys
   */
-static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const char *str, size_t len, zval *value, HashTable *dedup_key_strings) {
+static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const char *str, size_t len, zval *value, simdjson_php_parser *parser) {
 #if PHP_VERSION_ID >= 80300 // see simdjson_init_object
     if (UNEXPECTED(len <= 1)) {
         // Use interned string
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)str[0]) : ZSTR_EMPTY_ALLOC();
         zend_hash_update(ht, key, value);
     } else {
-        simdjson_hash_str_add_or_update(ht, str, len, value, dedup_key_strings);
+        simdjson_hash_str_add_or_update(ht, str, len, value, parser);
     }
 #else
     zend_string *key;
@@ -440,7 +421,7 @@ static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const c
     } else {
 #if PHP_VERSION_ID >= 80200
         zend_ulong h = zend_inline_hash_func(str, len);
-        key = simdjson_dedup_key(dedup_key_strings, str, len, h);
+        key = simdjson_dedup_key(parser, str, len, h);
 #else
         key = simdjson_string_init(str, len);
 #endif // PHP_VERSION_ID >= 80200
@@ -544,7 +525,7 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
             for (simdjson::dom::key_value_pair field : json_object) {
                 zval array_element;
                 simdjson_create_array(parser, field.value, &array_element);
-                simdjson_add_key_to_symtable(ht, field.key.data(), field.key.size(), &array_element, &parser->dedup_key_strings);
+                simdjson_add_key_to_symtable(ht, field.key.data(), field.key.size(), &array_element, parser);
             }
             break;
         }
@@ -647,7 +628,7 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
                     return error;
                 }
 
-                simdjson_add_key_to_object(ht, data, size, &value, &parser->dedup_key_strings);
+                simdjson_add_key_to_object(ht, data, size, &value, parser);
             }
             break;
         }
@@ -667,9 +648,9 @@ PHP_SIMDJSON_API simdjson_php_parser* php_simdjson_create_parser(void) /* {{{ */
 
 PHP_SIMDJSON_API void php_simdjson_free_parser(simdjson_php_parser* parser) /* {{{ */ {
 #if PHP_VERSION_ID >= 80200
-    // Destroy dedup_key_strings hash if was used
-    if (parser->dedup_key_strings.nNumUsed) {
-        simdjson_dedup_key_strings_release(&parser->dedup_key_strings);
+    // Release key strings held by the dedup cache
+    if (parser->dedup_used) {
+        simdjson_dedup_cache_release(parser);
     }
 #endif
     delete parser;
@@ -677,8 +658,11 @@ PHP_SIMDJSON_API void php_simdjson_free_parser(simdjson_php_parser* parser) /* {
 
 static simdjson_php_error_code simdjson_convert_element(simdjson::dom::element element, zval *return_value, bool associative, simdjson_php_parser *parser)  {
 #if PHP_VERSION_ID >= 80200
-    // Allocate table for reusing already allocated keys
-    simdjson_dedup_key_strings_init(&parser->dedup_key_strings, parser->dedup_key_strings_data);
+    // More than half of the dedup cache is filled with keys from previously decoded
+    // structures, so make space for new keys before decoding the next structure
+    if (UNEXPECTED(parser->dedup_used > SIMDJSON_DEDUP_STRING_COUNT / 2)) {
+        simdjson_dedup_cache_release(parser);
+    }
 #endif
     if (associative) {
         simdjson_create_array(parser, element, return_value);
