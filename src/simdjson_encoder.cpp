@@ -609,6 +609,7 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
     HashTable *myht;
     zend_refcounted *recursion_rc;
 
+    ZEND_ASSERT(Z_TYPE_P(val) == IS_OBJECT);
     zend_object *obj = Z_OBJ_P(val);
     myht = zend_get_properties_for(val, ZEND_PROP_PURPOSE_JSON);
 
@@ -645,7 +646,7 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
         ZVAL_UNDEF(&tmp);
 
         if (key) {
-            if (ZSTR_VAL(key)[0] == '\0' && ZSTR_LEN(key) > 0 && Z_TYPE_P(val) == IS_OBJECT) {
+            if (ZSTR_VAL(key)[0] == '\0' && ZSTR_LEN(key) > 0) {
                 /* Skip protected and private members. */
                 continue;
             }
