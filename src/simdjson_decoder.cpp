@@ -89,13 +89,19 @@ static zend_always_inline HashTable* simdjson_init_object(zval *zv, uint32_t siz
     // Initialize object
     zend_object_std_init(object, zend_standard_class_def);
 
-    // Initialize properties HashTable to expected size
-    object->properties = zend_new_array(size);
-    zend_hash_real_init_mixed(object->properties);
+    // Initialize properties HashTable to expected size. An empty object keeps
+    // properties == NULL, exactly like "new stdClass", so both allocations are skipped.
+    if (EXPECTED(size > 0)) {
+        object->properties = zend_new_array(size);
+        zend_hash_real_init_mixed(object->properties);
+    }
     ZVAL_OBJ(zv, object);
     return object->properties;
 #else
     object_init(zv);
+    if (UNEXPECTED(size == 0)) {
+        return NULL;
+    }
     return zend_std_get_properties(Z_OBJ_P(zv));
 #endif
 }
