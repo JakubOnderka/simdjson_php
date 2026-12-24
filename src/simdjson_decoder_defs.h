@@ -16,6 +16,11 @@
 #include "php.h"
 #include "simdjson.h"
 
+// Open addressing cache is sized so that at most half of the slots are ever
+// occupied (SIMDJSON_DEDUP_STRING_COUNT unique keys max), so probes always end
+// on an empty slot.
+#define SIMDJSON_DEDUP_CACHE_SIZE (SIMDJSON_DEDUP_STRING_COUNT * 2)
+
 #if PHP_VERSION_ID >= 80600
 // Since PHP 8.6, HT_SIZE_* macros was converted to functions, so we have to compute array size
 #define SIMDJSON_DEDUP_DATA_SIZE(nTableSize) \
@@ -35,9 +40,15 @@ struct simdjson_php_parser {
 public:
     simdjson::dom::parser parser;
     simdjson::ondemand::parser ondemand_parser;
-    HashTable dedup_key_strings;
 #if PHP_VERSION_ID >= 80200
-    char dedup_key_strings_data[SIMDJSON_DEDUP_DATA_SIZE(SIMDJSON_DEDUP_STRING_COUNT)];
+    // Flat open-addressed cache of deduplicated key strings. Each occupied slot
+    // (key != NULL) owns one reference to its string; references are dropped on
+    // cache reset and on parser destruction.
+    struct simdjson_dedup_slot {
+        zend_ulong h;
+        zend_string *key;
+    } dedup_cache[SIMDJSON_DEDUP_CACHE_SIZE];
+    uint32_t dedup_used;
 #endif
 };
 
