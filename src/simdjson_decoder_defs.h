@@ -43,12 +43,16 @@ public:
 #if PHP_VERSION_ID >= 80200
     // Flat open-addressed cache of deduplicated key strings. Each occupied slot
     // (key != NULL) owns one reference to its string; references are dropped on
-    // cache reset and on parser destruction.
+    // cache reset and on parser destruction. The member initializers make the
+    // empty-cache state explicit: the probe loop and the release path must never
+    // depend on `new simdjson_php_parser()` happening to zero these POD members,
+    // which value-initialization only guarantees while this struct keeps its
+    // implicitly-declared default constructor.
     struct simdjson_dedup_slot {
-        zend_ulong h;
-        zend_string *key;
+        zend_ulong h = 0;
+        zend_string *key = nullptr;
     } dedup_cache[SIMDJSON_DEDUP_CACHE_SIZE];
-    uint32_t dedup_used;
+    uint32_t dedup_used = 0;
 #endif
 };
 
