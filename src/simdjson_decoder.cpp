@@ -487,11 +487,11 @@ static zend_always_inline void simdjson_set_zval_to_bigint(zval *zv, std::string
     ZVAL_DOUBLE(zv, simdjson::internal::from_chars(digits.data(), digits.data() + digits.size()));
 }
 
-// True when the first element of an array is a bounded scalar, i.e. when the
-// tag-dispatch fill loops may run. Arrays led by a string or a container keep
-// the legacy loop verbatim: they gain nothing from the dispatch (arrays of
-// objects are the common JSON row shape, and pure-string arrays are common),
-// so they must not pay the per-element type compare either.
+// True when the first element of an array is a bounded scalar or a string,
+// i.e. when the tag-dispatch fill loops may run. Arrays led by a container
+// keep the legacy loop verbatim: arrays of objects are the common JSON row
+// shape and gain nothing from the dispatch, so they must not pay the
+// per-element type compare either.
 static zend_always_inline bool simdjson_head_is_scalar(simdjson::dom::array array) {
     switch ((*array.begin()).type()) {
         case simdjson::dom::element_type::INT64:
@@ -499,6 +499,7 @@ static zend_always_inline bool simdjson_head_is_scalar(simdjson::dom::array arra
         case simdjson::dom::element_type::DOUBLE:
         case simdjson::dom::element_type::BOOL:
         case simdjson::dom::element_type::NULL_VALUE:
+        case simdjson::dom::element_type::STRING:
             return true;
         default:
             return false;
@@ -551,13 +552,13 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
 #if PHP_VERSION_ID >= 80200
             /* Optimised variant of adding elements to array with known size available since PHP 8.2 */
             ZEND_HASH_FILL_PACKED(arr) {
-                /* Tag-dispatch fill: scalar elements are written straight into
-                 * the fill slot, skipping the per-element simdjson_create_array()
-                 * call and its type switch (the call cannot be inlined: the
-                 * function is recursive). The scalar-lead check keeps every
-                 * payload that cannot benefit — pure-string arrays, arrays of
-                 * objects, string-lead arrays — on the legacy loop verbatim,
-                 * so no shape pays the dispatch without gaining from it. */
+                /* Tag-dispatch fill: scalar and string elements are written
+                 * straight into the fill slot, skipping the per-element
+                 * simdjson_create_array() call and its type switch (the call
+                 * cannot be inlined: the function is recursive). The lead-type
+                 * check keeps every payload that cannot benefit — arrays led
+                 * by a container — on the legacy loop verbatim, so no shape
+                 * pays the dispatch without gaining from it. */
                 if (UNEXPECTED(!simdjson_head_is_scalar(json_array))) {
                     for (simdjson::dom::element child : json_array) {
                         simdjson_create_array(parser, child, __fill_val);
@@ -582,8 +583,11 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
                             case simdjson::dom::element_type::NULL_VALUE:
                                 ZVAL_NULL(__fill_val);
                                 break;
+                            case simdjson::dom::element_type::STRING:
+                                simdjson_set_zval_to_string(__fill_val, child.get_c_str().value_unsafe(), child.get_string_length().value_unsafe());
+                                break;
                             default:
-                                /* Strings mid-array, containers, bigints */
+                                /* Containers, bigints */
                                 simdjson_create_array(parser, child, __fill_val);
                                 break;
                         }
@@ -672,18 +676,18 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
 #if PHP_VERSION_ID >= 80200
             /* Optimised variant of adding elements to array with known size available since PHP 8.2 */
             /* Tag-dispatch fill, mirror of the packed array fill in
-             * simdjson_create_array: scalars are materialized directly and
-             * never fail (simdjson_create_object only returns errors for object
-             * property names and nested containers); the scalar-lead check
-             * keeps every payload that cannot benefit on the legacy loop
-             * verbatim. Elements go through the ZEND_HASH_FILL macros instead
-             * of zend_hash_next_index_insert_new(): the table is pre-sized to
-             * json_array.size(), and the insert API is an exported out-of-line
-             * call into PHP that re-checks packed mode, the next index and the
-             * capacity on every element. On the error path the fill counters
-             * are synchronized (FILL_FINISH) before the cleanup destructor, so
-             * a partially materialized array is destroyed exactly like one
-             * filled through per-element inserts. */
+             * simdjson_create_array: scalars and strings are materialized
+             * directly and never fail (simdjson_create_object only returns
+             * errors for object property names and nested containers); the
+             * lead-type check keeps every payload that cannot benefit on the
+             * legacy loop verbatim. Elements go through the ZEND_HASH_FILL
+             * macros instead of zend_hash_next_index_insert_new(): the table
+             * is pre-sized to json_array.size(), and the insert API is an
+             * exported out-of-line call into PHP that re-checks packed mode,
+             * the next index and the capacity on every element. On the error
+             * path the fill counters are synchronized (FILL_FINISH) before the
+             * cleanup destructor, so a partially materialized array is
+             * destroyed exactly like one filled through per-element inserts. */
             ZEND_HASH_FILL_PACKED(arr) {
                 if (UNEXPECTED(!simdjson_head_is_scalar(json_array))) {
                     for (simdjson::dom::element child : json_array) {
@@ -715,8 +719,11 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
                             case simdjson::dom::element_type::NULL_VALUE:
                                 ZVAL_NULL(__fill_val);
                                 break;
+                            case simdjson::dom::element_type::STRING:
+                                simdjson_set_zval_to_string(__fill_val, child.get_c_str().value_unsafe(), child.get_string_length().value_unsafe());
+                                break;
                             default: {
-                                /* Strings mid-array, containers, bigints */
+                                /* Containers, bigints */
                                 simdjson_php_error_code error = simdjson_create_object(parser, child, __fill_val);
                                 if (UNEXPECTED(error)) {
                                     ZEND_HASH_FILL_FINISH();
