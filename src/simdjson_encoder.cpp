@@ -661,6 +661,7 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
                 if (EG(exception)) {
                     SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
                     simdjson_release_properties(myht);
+                    zval_ptr_dtor(&tmp);
                     return FAILURE;
                 }
                 data = &tmp;
