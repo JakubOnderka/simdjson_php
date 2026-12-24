@@ -487,6 +487,24 @@ static zend_always_inline void simdjson_set_zval_to_bigint(zval *zv, std::string
     ZVAL_DOUBLE(zv, simdjson::internal::from_chars(digits.data(), digits.data() + digits.size()));
 }
 
+// True when the first element of an array is a bounded scalar, i.e. when the
+// tag-dispatch fill loops may run. Arrays led by a string or a container keep
+// the legacy loop verbatim: they gain nothing from the dispatch (arrays of
+// objects are the common JSON row shape, and pure-string arrays are common),
+// so they must not pay the per-element type compare either.
+static zend_always_inline bool simdjson_head_is_scalar(simdjson::dom::array array) {
+    switch ((*array.begin()).type()) {
+        case simdjson::dom::element_type::INT64:
+        case simdjson::dom::element_type::UINT64:
+        case simdjson::dom::element_type::DOUBLE:
+        case simdjson::dom::element_type::BOOL:
+        case simdjson::dom::element_type::NULL_VALUE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::element element, zval *return_value) {
     switch (element.type()) {
         //ASCII sort
@@ -533,9 +551,44 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
 #if PHP_VERSION_ID >= 80200
             /* Optimised variant of adding elements to array with known size available since PHP 8.2 */
             ZEND_HASH_FILL_PACKED(arr) {
-                for (simdjson::dom::element child : json_array) {
-                    simdjson_create_array(parser, child, __fill_val);
-                    ZEND_HASH_FILL_NEXT();
+                /* Tag-dispatch fill: scalar elements are written straight into
+                 * the fill slot, skipping the per-element simdjson_create_array()
+                 * call and its type switch (the call cannot be inlined: the
+                 * function is recursive). The scalar-lead check keeps every
+                 * payload that cannot benefit — pure-string arrays, arrays of
+                 * objects, string-lead arrays — on the legacy loop verbatim,
+                 * so no shape pays the dispatch without gaining from it. */
+                if (UNEXPECTED(!simdjson_head_is_scalar(json_array))) {
+                    for (simdjson::dom::element child : json_array) {
+                        simdjson_create_array(parser, child, __fill_val);
+                        ZEND_HASH_FILL_NEXT();
+                    }
+                } else {
+                    for (simdjson::dom::element child : json_array) {
+                        switch (child.type()) {
+                            case simdjson::dom::element_type::INT64:
+                                ZVAL_LONG(__fill_val, child.get_int64().value_unsafe());
+                                break;
+                            case simdjson::dom::element_type::UINT64:
+                                /* Parity with the generic path: UINT64 materializes as double */
+                                ZVAL_DOUBLE(__fill_val, (double) child.get_uint64().value_unsafe());
+                                break;
+                            case simdjson::dom::element_type::DOUBLE:
+                                ZVAL_DOUBLE(__fill_val, child.get_double().value_unsafe());
+                                break;
+                            case simdjson::dom::element_type::BOOL:
+                                ZVAL_BOOL(__fill_val, child.get_bool().value_unsafe());
+                                break;
+                            case simdjson::dom::element_type::NULL_VALUE:
+                                ZVAL_NULL(__fill_val);
+                                break;
+                            default:
+                                /* Strings mid-array, containers, bigints */
+                                simdjson_create_array(parser, child, __fill_val);
+                                break;
+                        }
+                        ZEND_HASH_FILL_NEXT();
+                    }
                 }
             } ZEND_HASH_FILL_END();
 #else
@@ -616,15 +669,56 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
 
             HashTable *arr = simdjson_init_packed_array(return_value, json_array.size());
 
-            for (simdjson::dom::element child : json_array) {
-                zval value;
-                simdjson_php_error_code error = simdjson_create_object(parser, child, &value);
-                if (UNEXPECTED(error)) {
-                    zval_ptr_dtor(return_value);
-                    ZVAL_NULL(return_value);
-                    return error;
+            /* Tag-dispatch fill, mirror of the packed array fill in
+             * simdjson_create_array: scalars are materialized directly and
+             * never fail (simdjson_create_object only returns errors for object
+             * property names and nested containers); the scalar-lead check
+             * keeps every payload that cannot benefit on the legacy loop
+             * verbatim. */
+            if (UNEXPECTED(!simdjson_head_is_scalar(json_array))) {
+                for (simdjson::dom::element child : json_array) {
+                    zval value;
+                    simdjson_php_error_code error = simdjson_create_object(parser, child, &value);
+                    if (UNEXPECTED(error)) {
+                        zval_ptr_dtor(return_value);
+                        ZVAL_NULL(return_value);
+                        return error;
+                    }
+                    zend_hash_next_index_insert_new(arr, &value);
                 }
-                zend_hash_next_index_insert_new(arr, &value);
+            } else {
+                for (simdjson::dom::element child : json_array) {
+                    zval value;
+                    switch (child.type()) {
+                        case simdjson::dom::element_type::INT64:
+                            ZVAL_LONG(&value, child.get_int64().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::UINT64:
+                            /* Parity with the generic path: UINT64 materializes as double */
+                            ZVAL_DOUBLE(&value, (double) child.get_uint64().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::DOUBLE:
+                            ZVAL_DOUBLE(&value, child.get_double().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::BOOL:
+                            ZVAL_BOOL(&value, child.get_bool().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::NULL_VALUE:
+                            ZVAL_NULL(&value);
+                            break;
+                        default: {
+                            /* Strings mid-array, containers, bigints */
+                            simdjson_php_error_code error = simdjson_create_object(parser, child, &value);
+                            if (UNEXPECTED(error)) {
+                                zval_ptr_dtor(return_value);
+                                ZVAL_NULL(return_value);
+                                return error;
+                            }
+                            break;
+                        }
+                    }
+                    zend_hash_next_index_insert_new(arr, &value);
+                }
             }
             break;
         }
