@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-php-${{ runner.os }}-${{ matrix.php-version }}-${{ github.sha }}
+          key: ccache-php-${{ runner.os }}-${{ matrix.php-version }}-${{ hashFiles('config.m4', 'src/**', '.github/workflows/integration.yml') }}
           restore-keys: |
             ccache-php-${{ runner.os }}-${{ matrix.php-version }}-
             ccache-php-${{ runner.os }}-
@@ -49,14 +49,15 @@ jobs:
           make -j$(nproc)
           sudo make install
 
-      - name: Show ccache statistics
-        run: ccache -s
-
       - name: Build extension
         run: |
+          export PATH="/usr/lib/ccache:$PATH"
           phpize
           ./configure
           make -j$(nproc)
+
+      - name: Show ccache statistics
+        run: ccache -s
 
       - name: Run tests
         env:
@@ -112,7 +113,9 @@ jobs:
           make -j$(nproc)
 
       - name: Run tests
-        run: make test TESTS="--show-diff -j2 -q"
+        env:
+          NO_INTERACTION: "true"
+        run: make test TESTS="--show-diff -j$(nproc) -q"
 
   ubuntu-no-simd-encoder:
     runs-on: ubuntu-latest
@@ -140,7 +143,7 @@ jobs:
       - name: Run tests
         env:
           NO_INTERACTION: "true"
-        run: make test TESTS="--show-diff -j2 -q"
+        run: make test TESTS="--show-diff -j$(nproc) -q"
 
   ubuntu:
     strategy:
@@ -184,10 +187,10 @@ jobs:
 
       - name: Run tests
         env:
-            NO_INTERACTION: "true"
-            SIMDJSON_HIGH_MEMORY_TESTS: "1"
+          NO_INTERACTION: "true"
+          SIMDJSON_HIGH_MEMORY_TESTS: "1"
         run: |
-            make test TESTS="--show-diff -j2 -q"
+          make test TESTS="--show-diff -j$(nproc) -q"
 
       - name: Show info
         run: "php -dextension=simdjson.so --ri simdjson"
@@ -233,6 +236,6 @@ jobs:
 
       - name: Run tests
         env:
-            SIMDJSON_HIGH_MEMORY_TESTS: "1"
+          SIMDJSON_HIGH_MEMORY_TESTS: "1"
         run: |
           make test TESTS="--show-diff -j2 -q"
