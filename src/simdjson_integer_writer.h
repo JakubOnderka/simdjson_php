@@ -67,7 +67,7 @@ zend_always_inline static char* write_lt1e8(char* p, uint64_t v) {
   return p + 4;
 }
 
-zend_always_inline char* simdjson_write_uint_jeaiii(char* p, uint64_t v) {
+zend_always_inline static char* simdjson_write_uint_jeaiii(char* p, uint64_t v) {
   if (v < 10000ULL) return write_lt10000(p, v);
   if (v < 100000000ULL) {                   // 5-8 digits
     uint64_t hi = v / 10000, lo = v % 10000;

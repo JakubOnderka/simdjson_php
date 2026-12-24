@@ -111,10 +111,10 @@ static inline void simdjson_append_long(smart_str *buf, zend_long number) {
     ZSTR_LEN(buf->s) += end - output;
 }
 
-static inline void simdjson_append_number_index(smart_str *buf, zend_ulong index) {
-    char *output = simdjson_smart_str_alloc(buf, strlen("18446744073709551615") + 2);
+static inline void simdjson_append_number_index(smart_str *buf, zend_long index) {
+    char *output = simdjson_smart_str_alloc(buf, strlen("-9223372036854775807") + 2);
     *output++ = '"';
-    char *end = simdjson_write_uint_jeaiii(output, index);
+    char *end = simdjson_write_int_jeaiii(output, index);
     *end = '"';
     ZSTR_LEN(buf->s) += end - output + 2;
 }
@@ -492,7 +492,7 @@ static zend_result simdjson_encode_mixed_array(smart_str *buf, HashTable *table,
 				return FAILURE;
 			}
 		} else {
-		    simdjson_append_number_index(buf, index);
+		    simdjson_append_number_index(buf, (zend_long)index);
 		}
 
 		simdjson_pretty_print_colon(buf, encoder);
@@ -677,7 +677,7 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
             }
         } else {
             simdjson_pretty_print_nl_ident(buf, encoder);
-            simdjson_append_number_index(buf, index);
+            simdjson_append_number_index(buf, (zend_long)index);
         }
 
         simdjson_pretty_print_colon(buf, encoder);
