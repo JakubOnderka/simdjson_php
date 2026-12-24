@@ -837,7 +837,9 @@ PHP_FUNCTION(simdjson_encode) {
         simdjson_smart_str_appendc(&buf, '\n');
     }
 
-    RETURN_NEW_STR(simdjson_smart_str_extract(&buf));
+    zend_string* json = simdjson_smart_str_extract(&buf);
+    GC_ADD_FLAGS(json, IS_STR_VALID_UTF8); // constructed json is always valid UTF8 string
+    RETURN_NEW_STR(json);
 }
 
 PHP_FUNCTION(simdjson_encode_to_stream) {
