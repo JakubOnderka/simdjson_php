@@ -283,12 +283,6 @@ static void simdjson_dedup_cache_release(simdjson_php_parser *parser) {
     parser->dedup_used = 0;
 }
 
-/*
- * Usually in JSON, keys repeat multiple times in one document, so doesn't make sense to allocated them again and again
- * This method check if key was already used in same JSON document and returns a reference or allocate new string if
- * is unique
- */
-
 /**
  * Comparison of a dedup candidate against the key bytes, replacing a variable-length
  * memcmp() call for the dominant short-key case. Deduplicated keys are capped at
@@ -335,6 +329,11 @@ static zend_always_inline bool simdjson_dedup_key_equals(const zend_string *key,
     return simdjson_load64(k + len - 8) == simdjson_load64(str + len - 8);
 }
 
+/*
+ * Usually in JSON, keys repeat multiple times in one document, so doesn't make sense to allocated them again and again
+ * This method check if key was already used in same JSON document and returns a reference or allocate new string if
+ * is unique
+ */
 static zend_always_inline zend_string* simdjson_dedup_key(simdjson_php_parser *parser, const char *str, size_t len, zend_ulong h) {
     zend_string *key;
     uint32_t idx;
@@ -490,9 +489,11 @@ static zend_always_inline void simdjson_set_zval_to_bigint(zval *zv, std::string
 static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::element element, zval *return_value) {
     switch (element.type()) {
         //ASCII sort
-        case simdjson::dom::element_type::STRING :
-            simdjson_set_zval_to_string(return_value, element.get_c_str().value_unsafe(), element.get_string_length().value_unsafe());
+        case simdjson::dom::element_type::STRING : {
+            std::string_view value = element.get_string().value_unsafe();
+            simdjson_set_zval_to_string(return_value, value.data(), value.size());
             break;
+        }
         case simdjson::dom::element_type::BIGINT :
             simdjson_set_zval_to_bigint(return_value, element.get_bigint().value_unsafe());
             break;
@@ -584,9 +585,11 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
 static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parser, simdjson::dom::element element, zval *return_value) {
     switch (element.type()) {
         //ASCII sort
-        case simdjson::dom::element_type::STRING :
-            simdjson_set_zval_to_string(return_value, element.get_c_str().value_unsafe(), element.get_string_length().value_unsafe());
+        case simdjson::dom::element_type::STRING : {
+            std::string_view value = element.get_string().value_unsafe();
+            simdjson_set_zval_to_string(return_value, value.data(), value.size());
             break;
+        }
         case simdjson::dom::element_type::BIGINT :
             simdjson_set_zval_to_bigint(return_value, element.get_bigint().value_unsafe());
             break;
