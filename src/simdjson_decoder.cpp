@@ -288,6 +288,53 @@ static void simdjson_dedup_cache_release(simdjson_php_parser *parser) {
  * This method check if key was already used in same JSON document and returns a reference or allocate new string if
  * is unique
  */
+
+/**
+ * Comparison of a dedup candidate against the key bytes, replacing a variable-length
+ * memcmp() call for the dominant short-key case. Deduplicated keys are capped at
+ * SIMDJSON_MAX_DEDUP_LENGTH bytes, so lengths up to 16 bytes are decided with two
+ * overlapping word loads and the remainder with a small word loop. Overlapping loads
+ * never read outside [p, p + len): both operands provide at least len readable bytes
+ * (zend_string content is NUL-terminated right after len bytes), and dedup keys are
+ * always at least 2 bytes long (shorter keys take the interned string path before
+ * deduplication).
+ */
+static zend_always_inline uint64_t simdjson_load64(const char *p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static zend_always_inline uint32_t simdjson_load32(const char *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static zend_always_inline bool simdjson_dedup_key_equals(const zend_string *key, const char *str, size_t len) {
+    const char *k = ZSTR_VAL(key);
+    if (UNEXPECTED(ZSTR_LEN(key) != len)) {
+        return false;
+    }
+    if (EXPECTED(len <= 3)) { // 2 or 3 bytes (len <= 1 never reaches dedup)
+        return k[0] == str[0] && k[len >> 1] == str[len >> 1] && k[len - 1] == str[len - 1];
+    }
+    if (EXPECTED(len <= 8)) {
+        return simdjson_load32(k) == simdjson_load32(str)
+            && simdjson_load32(k + len - 4) == simdjson_load32(str + len - 4);
+    }
+    if (EXPECTED(len <= 16)) {
+        return simdjson_load64(k) == simdjson_load64(str)
+            && simdjson_load64(k + len - 8) == simdjson_load64(str + len - 8);
+    }
+    for (size_t i = 0; i + 8 < len; i += 8) {
+        if (simdjson_load64(k + i) != simdjson_load64(str + i)) {
+            return false;
+        }
+    }
+    return simdjson_load64(k + len - 8) == simdjson_load64(str + len - 8);
+}
+
 static zend_always_inline zend_string* simdjson_dedup_key(simdjson_php_parser *parser, const char *str, size_t len, zend_ulong h) {
     zend_string *key;
     uint32_t idx;
@@ -302,7 +349,7 @@ static zend_always_inline zend_string* simdjson_dedup_key(simdjson_php_parser *p
     // SIMDJSON_DEDUP_CACHE_SIZE slots there is always an empty slot to stop at.
     idx = (uint32_t) h & (SIMDJSON_DEDUP_CACHE_SIZE - 1);
     while (EXPECTED((key = parser->dedup_cache[idx].key) != NULL)) {
-        if (parser->dedup_cache[idx].h == h && zend_string_equals_cstr(key, str, len)) { // Key already exists, reuse
+        if (parser->dedup_cache[idx].h == h && simdjson_dedup_key_equals(key, str, len)) { // Key already exists, reuse
             GC_ADDREF(key); // raise reference counter by one
             return key;
         }
