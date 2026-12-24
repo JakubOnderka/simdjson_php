@@ -669,6 +669,8 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
 
             HashTable *arr = simdjson_init_packed_array(return_value, json_array.size());
 
+#if PHP_VERSION_ID >= 80200
+            /* Optimised variant of adding elements to array with known size available since PHP 8.2 */
             /* Tag-dispatch fill, mirror of the packed array fill in
              * simdjson_create_array: scalars are materialized directly and
              * never fail (simdjson_create_object only returns errors for object
@@ -729,6 +731,18 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
                     }
                 }
             } ZEND_HASH_FILL_END();
+#else
+            for (simdjson::dom::element child : json_array) {
+                zval value;
+                simdjson_php_error_code error = simdjson_create_object(parser, child, &value);
+                if (UNEXPECTED(error)) {
+                    zval_ptr_dtor(return_value);
+                    ZVAL_NULL(return_value);
+                    return error;
+                }
+                zend_hash_next_index_insert_new(arr, &value);
+            }
+#endif
             break;
         }
         case simdjson::dom::element_type::OBJECT : {
