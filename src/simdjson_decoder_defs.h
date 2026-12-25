@@ -16,6 +16,14 @@
 #include "php.h"
 #include "simdjson.h"
 
+// Payloads up to this size are parsed with the request-reused parser: a
+// lazily created module-global parser (see simdjson_get_reused_parser() in
+// php_simdjson.cpp) shared by all decodes within one request and freed in
+// RSHUTDOWN, so its buffers are retained across calls but not across
+// requests. Larger payloads get a fresh parser per call. Also gates the
+// capacity pre-growth in build_parsed_json_cust().
+#define SIMDJSON_CAPACITY_RECLAIM_THRESHOLD 1024 * 1024 * 1 // 1MB
+
 // Open addressing cache is sized so that at most half of the slots are ever
 // occupied (SIMDJSON_DEDUP_STRING_COUNT unique keys max), so probes always end
 // on an empty slot.

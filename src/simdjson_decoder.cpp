@@ -30,6 +30,43 @@ extern "C" {
 
 #define SIMDJSON_DEPTH_CHECK_THRESHOLD 100000
 
+/*
+ * Clamp a user-requested nesting depth to a behaviorally equivalent value
+ * before handing it to either parser (dom or ondemand).
+ *
+ * set_max_depth() allocates stage 2 stacks proportional to the depth (9 bytes
+ * per unit, retained by the parser), while callers accept depths up to
+ * simdjson::SIMDJSON_MAX_DEPTH (php_simdjson.cpp), so an unclamped request
+ * could retain gigabytes. A document of length `len` can never nest deeper
+ * than len/2 (every level needs an opening and a closing byte), and even a
+ * malformed run of opening brackets nests at most len bytes deep, so any
+ * request above 2 * len errors exactly where a shallower equivalent would,
+ * and any request above the threshold errors where the threshold would: the
+ * clamp cannot change parse outcomes.
+ *
+ * Choose the depth in a way that both avoids frequent reallocations
+ * and avoids excessive amounts of wasted memory beyond multiples of the
+ * largest string ever decoded.
+ *
+ * If the depth is already sufficient to parse a string of length `len`,
+ * then use the parser's previous depth.
+ *
+ * Precondition: depth > len
+ * Postcondition: depth <= original_depth && depth > len
+ */
+static zend_always_inline size_t simdjson_clamp_depth(size_t parser_max_depth, size_t depth, size_t len) {
+    if (UNEXPECTED(depth > SIMDJSON_DEPTH_CHECK_THRESHOLD) && depth > len && depth > parser_max_depth) {
+        if (len < SIMDJSON_DEPTH_CHECK_THRESHOLD) {
+            depth = SIMDJSON_DEPTH_CHECK_THRESHOLD;
+        } else if (depth > len * 2) {
+            // In callers, simdjson_validate_depth ensures depth <= SIMDJSON_MAX_DEPTH (which is <= SIZE_MAX/8),
+            // so len * 2 is even smaller than the previous depth and won't overflow.
+            depth = len * 2;
+        }
+    }
+    return depth;
+}
+
 PHP_SIMDJSON_API const char* php_simdjson_error_msg(simdjson_php_error_code error) {
     switch (error) {
         case SIMDJSON_PHP_ERR_KEY_COUNT_NOT_COUNTABLE:
@@ -196,29 +233,35 @@ static zend_always_inline zend_string* simdjson_string_init(const char* buf, siz
 static simdjson::error_code
 build_parsed_json_cust(simdjson_php_parser* parser, simdjson::dom::element &doc, const char *buf, size_t len, bool realloc_if_needed,
                        size_t depth = simdjson::DEFAULT_MAX_DEPTH) {
-    if (UNEXPECTED(depth > SIMDJSON_DEPTH_CHECK_THRESHOLD) && depth > len && depth > parser->parser.max_depth()) {
-        /*
-         * Choose the depth in a way that both avoids frequent reallocations
-         * and avoids excessive amounts of wasted memory beyond multiples of the largest string ever decoded.
-         *
-         * If the depth is already sufficient to parse a string of length `len`,
-         * then use the parser's previous depth.
-         *
-         * Precondition: depth > len
-         * Postcondition: depth <= original_depth && depth > len
-         */
-        if (len < SIMDJSON_DEPTH_CHECK_THRESHOLD) {
-            depth = SIMDJSON_DEPTH_CHECK_THRESHOLD;
-        } else if (depth > len * 2) {
-            // In callers, simdjson_validate_depth ensures depth <= SIMDJSON_MAX_DEPTH (which is <= SIZE_MAX/8),
-            // so len * 2 is even smaller than the previous depth and won't overflow.
-            depth = len * 2;
-        }
-    }
+    depth = simdjson_clamp_depth(parser->parser.max_depth(), depth, len);
 
-    if (depth != parser->parser.max_depth()) {
-        SIMDJSON_PHP_TRY(parser->parser.allocate(len, depth));
+    /* Single allocation request per parse. dom::parser::allocate() resizes
+     * capacity and max_depth to exactly what is asked (a dimension that
+     * already matches is left untouched), so only raise the capacity request
+     * on a new high-water mark and keep the doubling as retained slack:
+     * - payloads up to the parser-reuse threshold share the request-reused
+     *   parser, whose stage-1 structural indexes (4 bytes per capacity byte)
+     *   are sized by this call and reallocate in full at every new capacity,
+     *   so ask for double the payload and let later payloads in the same
+     *   request skip that realloc (simdjson's "reusing the parser"
+     *   guidance);
+     * - larger payloads get a fresh parser per call and ask for the exact
+     *   size.
+     * Note what the slack does NOT cover: the parse result's document tape
+     * (~8 B per byte) and string pool (~1.7 B per byte) live in the
+     * parser's document member and are grown by ensure_capacity() at the
+     * exact payload length, so they still reallocate at each new payload
+     * high-water mark; the capacity slack only removes the index reallocs.
+     * Depth is passed through as-is: stage 2 enforces it per call and it may
+     * legitimately go down; the exact-resize keeps it in sync. Requesting
+     * the current capacity whenever len still fits means a depth-driven
+     * realloc no longer discards the capacity slack paid earlier. When
+     * nothing must change, allocate() is two inlined comparisons. */
+    size_t capacity = parser->parser.capacity();
+    if (UNEXPECTED(len > capacity)) {
+        capacity = len <= SIMDJSON_CAPACITY_RECLAIM_THRESHOLD ? 2 * len : len;
     }
+    SIMDJSON_PHP_TRY(parser->parser.allocate(capacity, depth));
 
     SIMDJSON_PHP_TRY(parser->parser.parse(buf, len, realloc_if_needed).get(doc));
 
@@ -786,6 +829,11 @@ PHP_SIMDJSON_API simdjson_php_error_code php_simdjson_validate(simdjson_php_pars
     simdjson::ondemand::document doc;
     simdjson::ondemand::value value;
 
+    // Clamp like the dom path: the ondemand parser shares the dom
+    // implementation, whose set_max_depth() allocates stacks proportional to
+    // the requested depth; any larger request is behaviorally equivalent for
+    // this document (see simdjson_clamp_depth).
+    depth = simdjson_clamp_depth(parser->ondemand_parser.max_depth(), depth, ZSTR_LEN(json));
     SIMDJSON_PHP_TRY(parser->ondemand_parser.allocate(ZSTR_LEN(json), depth));
     SIMDJSON_PHP_TRY(parser->ondemand_parser.iterate(simdjson_padded_string_view(json, jsonbuffer)).get(doc));
 
