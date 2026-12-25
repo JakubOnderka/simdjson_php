@@ -29,6 +29,32 @@ extern "C" {
 
 #define SIMDJSON_DEPTH_CHECK_THRESHOLD 100000
 
+/*
+ * Lower an oversized depth request to a behaviorally equivalent value.
+ *
+ * set_max_depth() maps stage 2 stacks proportional to depth (9 bytes per
+ * unit, retained until the parser reallocates), while the extension accepts
+ * depths up to simdjson::SIMDJSON_MAX_DEPTH (php_simdjson.cpp), so an
+ * unclamped request can retain gigabytes. A `len`-byte document cannot nest
+ * deeper than `len` even when malformed, so reducing an excessive request
+ * to SIMDJSON_DEPTH_CHECK_THRESHOLD (small documents) or 2 * len (large
+ * ones) cannot change any parse outcome; both floors stay high enough to
+ * keep stacks from reallocating as documents grow. Depth already bounded by
+ * the parser's current max_depth is passed through unchanged.
+ */
+static zend_always_inline size_t simdjson_clamp_depth(size_t parser_max_depth, size_t depth, size_t len) {
+    if (UNEXPECTED(depth > SIMDJSON_DEPTH_CHECK_THRESHOLD) && depth > len && depth > parser_max_depth) {
+        if (len < SIMDJSON_DEPTH_CHECK_THRESHOLD) {
+            depth = SIMDJSON_DEPTH_CHECK_THRESHOLD;
+        } else if (depth > len * 2) {
+            // In callers, simdjson_validate_depth ensures depth <= SIMDJSON_MAX_DEPTH (which is <= SIZE_MAX/8),
+            // so len * 2 is even smaller than the previous depth and won't overflow.
+            depth = len * 2;
+        }
+    }
+    return depth;
+}
+
 PHP_SIMDJSON_API const char* php_simdjson_error_msg(simdjson_php_error_code error) {
     switch (error) {
         case SIMDJSON_PHP_ERR_KEY_COUNT_NOT_COUNTABLE:
@@ -190,29 +216,33 @@ static zend_always_inline zend_string* simdjson_string_init(const char* buf, siz
 static simdjson::error_code
 build_parsed_json_cust(simdjson_php_parser* parser, simdjson::dom::element &doc, const char *buf, size_t len, bool realloc_if_needed,
                        size_t depth = simdjson::DEFAULT_MAX_DEPTH) {
-    if (UNEXPECTED(depth > SIMDJSON_DEPTH_CHECK_THRESHOLD) && depth > len && depth > parser->parser.max_depth()) {
-        /*
-         * Choose the depth in a way that both avoids frequent reallocations
-         * and avoids excessive amounts of wasted memory beyond multiples of the largest string ever decoded.
-         *
-         * If the depth is already sufficient to parse a string of length `len`,
-         * then use the parser's previous depth.
-         *
-         * Precondition: depth > len
-         * Postcondition: depth <= original_depth && depth > len
-         */
-        if (len < SIMDJSON_DEPTH_CHECK_THRESHOLD) {
-            depth = SIMDJSON_DEPTH_CHECK_THRESHOLD;
-        } else if (depth > len * 2) {
-            // In callers, simdjson_validate_depth ensures depth <= SIMDJSON_MAX_DEPTH (which is <= SIZE_MAX/8),
-            // so len * 2 is even smaller than the previous depth and won't overflow.
-            depth = len * 2;
+    depth = simdjson_clamp_depth(parser->parser.max_depth(), depth, len);
+
+    /* Single allocate() request per parse: it resizes capacity and
+     * max_depth to exactly what is asked and leaves a matching dimension
+     * untouched, so the steady state is two comparisons. Capacity is
+     * doubled only on a new payload high-water and only below the
+     * parser-reuse threshold (larger payloads get a fresh parser per call
+     * and pay the exact size); the slack lets later payloads in the same
+     * request skip reallocating the stage-1 structural indexes (4 bytes
+     * per capacity byte). It does not cover the document tape (~8 B per
+     * byte) or string pool (~1.7 B per byte), which parse()'s
+     * ensure_capacity() grows to the exact payload length anyway.
+     * Re-requesting the current capacity when the payload still fits keeps
+     * a depth-driven resize from discarding the slack. Depth passes
+     * through unchanged: stage 2 enforces it per call and it may shrink. */
+    size_t capacity = parser->parser.capacity();
+    if (UNEXPECTED(len > capacity)) {
+        capacity = len <= SIMDJSON_CAPACITY_RECLAIM_THRESHOLD ? 2 * len : len;
+        /* parse()'s ensure_capacity() floors capacity at
+         * dom::MINIMAL_DOCUMENT_CAPACITY (a fresh parser starts at 0), so
+         * requesting less would reallocate the indexes again inside
+         * parse(). */
+        if (capacity < simdjson::dom::MINIMAL_DOCUMENT_CAPACITY) {
+            capacity = simdjson::dom::MINIMAL_DOCUMENT_CAPACITY;
         }
     }
-
-    if (depth != parser->parser.max_depth()) {
-        SIMDJSON_PHP_TRY(parser->parser.allocate(len, depth));
-    }
+    SIMDJSON_PHP_TRY(parser->parser.allocate(capacity, depth));
 
     SIMDJSON_PHP_TRY(parser->parser.parse(buf, len, realloc_if_needed).get(doc));
 
