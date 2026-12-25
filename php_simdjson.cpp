@@ -55,7 +55,6 @@ static int le_simdjson_parser = 0;
 
 #define SIMDJSON_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(simdjson, v)
 
-#define SIMDJSON_CAPACITY_RECLAIM_THRESHOLD 1024 * 1024 * 1 // 1MB
 #define SIMDJSON_SHOULD_REUSE_PARSER(zstr_len) EXPECTED(zstr_len <= SIMDJSON_CAPACITY_RECLAIM_THRESHOLD)
 #define SIMDJSON_PARAM_STREAM(stream) \
     do { \
@@ -65,7 +64,9 @@ static int le_simdjson_parser = 0;
     php_stream_from_res(stream, Z_RES_P(res)); \
     } while (0);
 
-// Get parser that can be reused multiple times to avoid allocation and deallocation
+// Get the parser reused by all decodes of the current request, to avoid
+// allocating and freeing one per call. Created lazily, freed in RSHUTDOWN:
+// not a process-wide singleton, and the capacity it grows does not survive.
 static simdjson_php_parser *simdjson_get_reused_parser() {
     simdjson_php_parser *parser = SIMDJSON_G(parser);
     if (parser == NULL) {
@@ -107,6 +108,8 @@ static void simdjson_free_parser_owned(zend_resource *resource) {
     zend_list_delete(resource);
 }
 
+// The returned parser is valid only until the current request ends
+// (RSHUTDOWN frees it); call again after any simdjson_cleanup().
 PHP_SIMDJSON_API struct simdjson_php_parser *php_simdjson_get_default_singleton_parser(void) {
     return simdjson_get_reused_parser();
 }
