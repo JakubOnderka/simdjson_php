@@ -26,7 +26,6 @@ extern "C" {
 
 #define SIMDJSON_PHP_TRY(EXPR) { auto _err = (EXPR); if (UNEXPECTED(_err)) { return _err; } }
 #define SIMDJSON_PHP_CHECK_ERROR(EXPR) { auto _err = (EXPR).error(); if (UNEXPECTED(_err)) { return _err; } }
-#define SIMDJSON_PHP_VALUE(EXPR) ({ auto _res = EXPR; auto _err = _res.error(); if (UNEXPECTED(_err)) { return _err; } _res.value_unsafe(); })
 
 #define SIMDJSON_DEPTH_CHECK_THRESHOLD 100000
 
@@ -69,11 +68,6 @@ get_key_with_optional_prefix_ondemand(simdjson::ondemand::document &doc, std::st
     /* TODO: Deprecate in a subsequent minor release and remove in a major release to comply with the standard. */
     auto std_pointer = ((!json_pointer.empty() && json_pointer[0] != '/') ? "/" : "") + std::string(json_pointer.begin(), json_pointer.end());
     return doc.at_pointer(std_pointer);
-}
-
-/** Integers that do not fit into 64 bits are valid JSON, they are decoded to double */
-static zend_always_inline simdjson::error_code simdjson_number_error(simdjson::error_code error) {
-    return error == simdjson::BIGINT_ERROR ? simdjson::SUCCESS : error;
 }
 
 // Initialize stdClass object and return pointer to properties HashTable
@@ -722,36 +716,6 @@ static simdjson_php_error_code simdjson_convert_element(simdjson::dom::element e
     }
 }
 
-static simdjson_php_error_code simdjson_ondemand_validate(simdjson::ondemand::value element, size_t max_depth) {
-    if (UNEXPECTED(element.current_depth() >= max_depth)) {
-        return simdjson::DEPTH_ERROR;
-    }
-
-    switch (SIMDJSON_PHP_VALUE(element.type())) {
-        case simdjson::ondemand::json_type::array:
-            for (auto child : element.get_array()) {
-                SIMDJSON_PHP_TRY(simdjson_ondemand_validate(SIMDJSON_PHP_VALUE(child), max_depth));
-            }
-            break;
-        case simdjson::ondemand::json_type::object:
-            for (auto field : element.get_object()) {
-                SIMDJSON_PHP_TRY(simdjson_ondemand_validate(SIMDJSON_PHP_VALUE(field).value(), max_depth));
-            }
-            break;
-        case simdjson::ondemand::json_type::number:
-            return simdjson_number_error(element.get_number().error());
-        case simdjson::ondemand::json_type::string:
-            return element.get_raw_json_string().error();
-        case simdjson::ondemand::json_type::boolean:
-            return element.get_bool().error();
-        case simdjson::ondemand::json_type::null:
-            return element.is_null().error();
-        default:
-            ZEND_UNREACHABLE();
-    }
-    return simdjson::SUCCESS;
-}
-
 // Decode simple and common JSON values without allocating and using simdjson parser
 bool simdjson_simple_decode(const char *json, size_t len, zval *return_value, bool associative) {
     if (len == 2) {
@@ -785,35 +749,15 @@ bool simdjson_simple_decode(const char *json, size_t len, zval *return_value, bo
 }
 
 PHP_SIMDJSON_API simdjson_php_error_code php_simdjson_validate(simdjson_php_parser* parser, const zend_string *json, size_t depth) {
-    simdjson::padded_string jsonbuffer;
-    simdjson::ondemand::document doc;
-    simdjson::ondemand::value value;
-
-    SIMDJSON_PHP_TRY(parser->ondemand_parser.allocate(ZSTR_LEN(json), depth));
-    SIMDJSON_PHP_TRY(parser->ondemand_parser.iterate(simdjson_padded_string_view(json, jsonbuffer)).get(doc));
-
-    // In case document is just scalar type, directly return error code
-    switch (SIMDJSON_PHP_VALUE(doc.type())) {
-        case simdjson::ondemand::json_type::number:
-            return simdjson_number_error(doc.get_number().error());
-        case simdjson::ondemand::json_type::string:
-            return doc.get_raw_json_string().error();
-        case simdjson::ondemand::json_type::boolean:
-            return doc.get_bool().error();
-        case simdjson::ondemand::json_type::null:
-            return doc.is_null().error();
-        default:
-           break; // all other values intentionally ignored
-    }
-
-    SIMDJSON_PHP_TRY(doc.get(value));
-    SIMDJSON_PHP_TRY(simdjson_ondemand_validate(value, depth));
-
-    if (UNEXPECTED(!doc.at_end())) {
-        return simdjson::TRAILING_CONTENT;
-    }
-
-    return simdjson::SUCCESS;
+    simdjson::dom::element doc;
+    /*
+     * Parse exactly like simdjson_decode() (build_parsed_json_cust: the shared
+     * depth clamp, the parser's exact per-call depth, stage 1 + stage 2 with
+     * full escape/UTF-8 and number validation), without converting the result
+     * to PHP values. This makes simdjson_validate() agree with
+     * simdjson_decode() by construction.
+     */
+    return build_parsed_json_cust(parser, doc, ZSTR_VAL(json), ZSTR_LEN(json), simdjson_realloc_needed(json), depth);
 }
 
 PHP_SIMDJSON_API simdjson_php_error_code php_simdjson_parse(simdjson_php_parser* parser, const zend_string *json, zval *return_value, bool associative, size_t depth) /* {{{ */ {
