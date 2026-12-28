@@ -479,6 +479,24 @@ PHP_FUNCTION(simdjson_decode_from_input) {
         // rewind to start of the request
         php_stream_rewind(body);
 
+        // Large file-backed request bodies can be parsed directly from mmap.
+        // Other streams retain the padded-copy fallback below.
+        const char *mapped_json = simdjson_stream_mmap(body, SG(read_post_bytes), &len);
+        if (mapped_json != NULL) {
+            // The mapping is large, so use a fresh parser and destroy it before
+            // unmapping; it must not retain pointers into the mapped input.
+            simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+            error = php_simdjson_parse_buffer(simdjson_php_parser, mapped_json, len, return_value, associative, depth);
+            php_simdjson_free_parser(simdjson_php_parser);
+            php_stream_mmap_unmap(body);
+            if (UNEXPECTED(error)) {
+                php_simdjson_throw_jsonexception(error);
+                RETURN_THROWS();
+            }
+            return;
+        }
+        php_stream_rewind(body);
+
         // copy stream to memory
         if ((json = simdjson_stream_copy_to_mem<true>(body, SG(read_post_bytes), &len)) == NULL) {
             php_simdjson_throw_jsonexception(simdjson::EMPTY);
