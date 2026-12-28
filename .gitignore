@@ -31,9 +31,10 @@ modules/
 *.lo
 *.dep
 php_test_results_*.txt
-tests/*
+tests/**/*
+!tests/**/
 !tests/**/*.phpt
-!tests/_files/
+!tests/_files/**
 *~
 configure.ac
 /cmake-*
