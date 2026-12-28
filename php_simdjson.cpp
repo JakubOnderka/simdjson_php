@@ -110,7 +110,8 @@ static const char* simdjson_stream_mmap(php_stream *stream, size_t size, size_t 
     madvise((void*)p, *mapped, MADV_SEQUENTIAL);
 #endif
 
-    // Seek to end of mapped part of file
+    // Seek to end of mapped part of file. Callers must not seek again when
+    // unmapping, since php_stream_mmap_unmap_ex() would advance it twice.
     if (php_stream_seek(stream, *mapped, SEEK_CUR) != 0) {
         php_stream_mmap_unmap(stream);
         return NULL;
@@ -349,7 +350,7 @@ standard_decoding:
         simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
         error = php_simdjson_parse_buffer(simdjson_php_parser, p, len, return_value, associative, depth);
         php_simdjson_free_parser(simdjson_php_parser);
-        php_stream_mmap_unmap_ex(stream, len);
+        php_stream_mmap_unmap(stream);
     } else {
         if ((json = simdjson_stream_copy_to_mem<true>(stream, ssbuf.sb.st_size, &len)) == NULL) {
             php_simdjson_throw_jsonexception(simdjson::EMPTY);
@@ -1027,7 +1028,7 @@ PHP_FUNCTION(simdjson_base64_encode_from_stream) {
             output_string = zend_string_alloc(encoded_length, 0);
             simdutf::binary_to_base64(p, len, ZSTR_VAL(output_string), options);
         }
-        php_stream_mmap_unmap_ex(stream, len);
+        php_stream_mmap_unmap(stream);
     } else {
         if (UNEXPECTED((str = simdjson_stream_copy_to_mem<false>(stream, ssbuf.sb.st_size, &len)) == NULL)) {
             RETURN_EMPTY_STRING(); // return false?
