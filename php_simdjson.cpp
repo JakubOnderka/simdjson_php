@@ -52,6 +52,7 @@ zend_string *simdjson_json_serialize;
 ZEND_DECLARE_MODULE_GLOBALS(simdjson);
 
 static int le_simdjson_parser = 0;
+static int le_simdjson_mapping = 0;
 
 #define SIMDJSON_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(simdjson, v)
 
@@ -133,14 +134,30 @@ struct simdjson_stream_mapping {
     size_t len = 0;
     void *address = nullptr;
     size_t address_len = 0;
+    zend_resource *resource = nullptr;
 };
 
-static void simdjson_stream_mapping_clear(simdjson_stream_mapping *mapping) {
+struct simdjson_mapping_node {
+    void *address;
+    size_t address_len;
+};
+
+static ZEND_RSRC_DTOR_FUNC(simdjson_mapping_dtor) {
+    simdjson_mapping_node *node = (simdjson_mapping_node *)res->ptr;
 #if defined(HAVE_MMAP) && SIMDJSON_HAS_UNISTD_H
-    if (mapping->address != nullptr) {
-        munmap(mapping->address, mapping->address_len);
+    if (node->address != nullptr) {
+        munmap(node->address, node->address_len);
+        node->address = nullptr;
     }
 #endif
+    efree(node);
+}
+
+static void simdjson_stream_mapping_clear(simdjson_stream_mapping *mapping) {
+    if (mapping->resource != nullptr) {
+        zend_list_delete(mapping->resource);
+        mapping->resource = nullptr;
+    }
     mapping->data = nullptr;
     mapping->len = 0;
     mapping->address = nullptr;
@@ -185,17 +202,35 @@ static bool simdjson_stream_mmap(php_stream *stream, zend_off_t file_size, simdj
     }
     const size_t total_size = file_size_bytes + simdjson::SIMDJSON_PADDING;
 
+    // Register tracking before mapping so a bailout cannot leave an untracked mapping.
+    simdjson_mapping_node *node = (simdjson_mapping_node *)emalloc(sizeof(*node));
+    if (node == nullptr) {
+        return false;
+    }
+    node->address = nullptr;
+    node->address_len = 0;
+    mapping->resource = zend_register_resource(node, le_simdjson_mapping);
+    if (mapping->resource == nullptr) {
+        efree(node);
+        return false;
+    }
+
     // Reserve readable zero-filled padding after the file mapping. MAP_FIXED
     // replaces only the file portion, leaving the trailing anonymous pages intact.
     void *anonymous = mmap(nullptr, total_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (anonymous == MAP_FAILED) {
+        simdjson_stream_mapping_clear(mapping);
         return false;
     }
     void *file = mmap(anonymous, file_size_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
     if (file == MAP_FAILED) {
         munmap(anonymous, total_size);
+        simdjson_stream_mapping_clear(mapping);
         return false;
     }
+
+    node->address = file;
+    node->address_len = total_size;
 
     mapping->address = file;
     mapping->address_len = total_size;
@@ -1276,6 +1311,11 @@ PHP_MINIT_FUNCTION (simdjson) {
     le_simdjson_parser = zend_register_list_destructors_ex(
         simdjson_parser_dtor, NULL, "simdjson parser", module_number);
     if (le_simdjson_parser == FAILURE) {
+        return FAILURE;
+    }
+    le_simdjson_mapping = zend_register_list_destructors_ex(
+        simdjson_mapping_dtor, NULL, "simdjson mmap", module_number);
+    if (le_simdjson_mapping == FAILURE) {
         return FAILURE;
     }
 
