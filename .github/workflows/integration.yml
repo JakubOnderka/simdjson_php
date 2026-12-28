@@ -129,6 +129,7 @@ jobs:
         with:
           php-version: "8.5"
           extensions: json
+          coverage: none
           tools: phpize, php-config
 
       - name: Build extension with generic encoder
@@ -174,6 +175,7 @@ jobs:
         with:
           php-version: "${{ matrix.php-version }}"
           extensions: json
+          coverage: none
           tools: phpize, php-config
         env:
           phpts: ${{ matrix.zts-mode }}
