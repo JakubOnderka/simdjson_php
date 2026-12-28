@@ -128,31 +128,97 @@ static zend_always_inline bool simdjson_validate_depth(zend_long depth, const in
     return true;
 }
 
-static const char* simdjson_stream_mmap(php_stream *stream, size_t size, size_t *mapped) {
+struct simdjson_stream_mapping {
+    const char *data = nullptr;
+    size_t len = 0;
+    void *address = nullptr;
+    size_t address_len = 0;
+};
+
+static void simdjson_stream_mapping_clear(simdjson_stream_mapping *mapping) {
+#if defined(HAVE_MMAP) && SIMDJSON_HAS_UNISTD_H
+    if (mapping->address != nullptr) {
+        munmap(mapping->address, mapping->address_len);
+    }
+#endif
+    mapping->data = nullptr;
+    mapping->len = 0;
+    mapping->address = nullptr;
+    mapping->address_len = 0;
+}
+
+static bool simdjson_stream_mmap(php_stream *stream, zend_off_t file_size, simdjson_stream_mapping *mapping) {
+    *mapping = {};
+
+#if !defined(HAVE_MMAP) || !SIMDJSON_HAS_UNISTD_H
+    (void)stream;
+    (void)file_size;
+    return false;
+#else
     // mmap has big overhead for small files, so use it just for files that are bigger than 1 MB
-    if (size < SIMDJSON_CAPACITY_RECLAIM_THRESHOLD) {
-        return NULL;
-    }
-    if (!php_stream_mmap_possible(stream)) {
-        return NULL;
-    }
-    const char* p = php_stream_mmap_range(stream, stream->position, PHP_STREAM_MMAP_ALL, PHP_STREAM_MAP_MODE_SHARED_READONLY, mapped);
-    if (p == NULL) {
-        return NULL;
+    if (file_size < SIMDJSON_CAPACITY_RECLAIM_THRESHOLD || !php_stream_mmap_possible(stream)) {
+        return false;
     }
 
-#if defined(HAVE_MMAP) && defined(MADV_SEQUENTIAL)
-    // Give advise to OS how we will use mmapped file
-    madvise((void*)p, *mapped, MADV_SEQUENTIAL);
+    const zend_off_t position = stream->position;
+    if (position < 0) {
+        return false;
+    }
+
+    if (php_stream_can_cast(stream, PHP_STREAM_AS_FD) != SUCCESS) {
+        return false;
+    }
+    int fd = -1;
+    if (php_stream_cast(stream, PHP_STREAM_AS_FD, (void **)&fd, 0) != SUCCESS || fd < 0) {
+        return false;
+    }
+
+    if (file_size <= 0 || (uint64_t)file_size > (uint64_t)(SIZE_MAX - simdjson::SIMDJSON_PADDING) || position > file_size) {
+        return false;
+    }
+
+    const size_t file_size_bytes = (size_t)file_size;
+    const size_t offset = (size_t)position;
+    const size_t mapped_len = file_size_bytes - offset;
+    if (mapped_len == 0) {
+        return false;
+    }
+    const size_t total_size = file_size_bytes + simdjson::SIMDJSON_PADDING;
+
+    // Reserve readable zero-filled padding after the file mapping. MAP_FIXED
+    // replaces only the file portion, leaving the trailing anonymous pages intact.
+    void *anonymous = mmap(nullptr, total_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anonymous == MAP_FAILED) {
+        return false;
+    }
+    void *file = mmap(anonymous, file_size_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (file == MAP_FAILED) {
+        munmap(anonymous, total_size);
+        return false;
+    }
+
+    mapping->address = file;
+    mapping->address_len = total_size;
+    mapping->data = (const char *)file + offset;
+    mapping->len = mapped_len;
+
+#if defined(MADV_SEQUENTIAL)
+    madvise(file, total_size, MADV_SEQUENTIAL);
 #endif
 
-    // Seek to end of mapped part of file. Callers must not seek again when
-    // unmapping, since php_stream_mmap_unmap_ex() would advance it twice.
-    if (php_stream_seek(stream, *mapped, SEEK_CUR) != 0) {
-        php_stream_mmap_unmap(stream);
-        return NULL;
+    // Leave the stream at the end of the mapped input. Mapping cleanup only
+    // releases the mapping and does not change the stream position.
+    if (php_stream_seek(stream, file_size, SEEK_SET) != 0) {
+        simdjson_stream_mapping_clear(mapping);
+        php_stream_seek(stream, position, SEEK_SET);
+        return false;
     }
-    return p;
+    return true;
+#endif
+}
+
+static void simdjson_stream_mmap_unmap(simdjson_stream_mapping *mapping) {
+    simdjson_stream_mapping_clear(mapping);
 }
 
 // Simplified version of _php_stream_copy_to_mem that always allocate string with required padding (when with_padding)
@@ -382,15 +448,16 @@ standard_decoding:
         ssbuf.sb.st_size = 0;
     }
 
-    const char* p = simdjson_stream_mmap(stream, ssbuf.sb.st_size, &len);
-    if (p != NULL) {
+    simdjson_stream_mapping mapping;
+    if (simdjson_stream_mmap(stream, ssbuf.sb.st_size, &mapping)) {
         // No need to call simdjson_simple_decode as we mmap only files bigger that 1 MB
         // Also we don't need to check if we should reuse parser
         zend_resource *parser_resource;
         simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
-        error = php_simdjson_parse_buffer(simdjson_php_parser, p, len, return_value, associative, depth);
+        len = mapping.len;
+        error = php_simdjson_parse_buffer(simdjson_php_parser, mapping.data, len, return_value, associative, depth);
         simdjson_free_parser_owned(parser_resource);
-        php_stream_mmap_unmap(stream);
+        simdjson_stream_mmap_unmap(&mapping);
     } else {
         if ((json = simdjson_stream_copy_to_mem<true>(stream, ssbuf.sb.st_size, &len)) == NULL) {
             php_simdjson_throw_jsonexception(simdjson::EMPTY);
@@ -481,14 +548,20 @@ PHP_FUNCTION(simdjson_decode_from_input) {
 
         // Large file-backed request bodies can be parsed directly from mmap.
         // Other streams retain the padded-copy fallback below.
-        const char *mapped_json = simdjson_stream_mmap(body, SG(read_post_bytes), &len);
-        if (mapped_json != NULL) {
+        php_stream_statbuf ssbuf;
+        if (php_stream_stat(body, &ssbuf) != 0 || ssbuf.sb.st_size < 0) {
+            ssbuf.sb.st_size = 0;
+        }
+        simdjson_stream_mapping mapping;
+        if (simdjson_stream_mmap(body, ssbuf.sb.st_size, &mapping)) {
             // The mapping is large, so use a fresh parser and destroy it before
             // unmapping; it must not retain pointers into the mapped input.
-            simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
-            error = php_simdjson_parse_buffer(simdjson_php_parser, mapped_json, len, return_value, associative, depth);
-            php_simdjson_free_parser(simdjson_php_parser);
-            php_stream_mmap_unmap(body);
+            zend_resource *parser_resource;
+            simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
+            len = mapping.len;
+            error = php_simdjson_parse_buffer(simdjson_php_parser, mapping.data, len, return_value, associative, depth);
+            simdjson_free_parser_owned(parser_resource);
+            simdjson_stream_mmap_unmap(&mapping);
             if (UNEXPECTED(error)) {
                 php_simdjson_throw_jsonexception(error);
                 RETURN_THROWS();
@@ -1080,8 +1153,10 @@ PHP_FUNCTION(simdjson_base64_encode_from_stream) {
         ssbuf.sb.st_size = 0;
     }
 
-    const char* p = simdjson_stream_mmap(stream, ssbuf.sb.st_size, &len);
-    if (p != NULL) {
+    simdjson_stream_mapping mapping;
+    if (simdjson_stream_mmap(stream, ssbuf.sb.st_size, &mapping)) {
+        len = mapping.len;
+        const char *p = mapping.data;
         if (line_length) {
             encoded_length = simdutf::base64_length_from_binary_with_lines(len, options, line_length);
             output_string = zend_string_alloc(encoded_length, 0);
@@ -1091,7 +1166,7 @@ PHP_FUNCTION(simdjson_base64_encode_from_stream) {
             output_string = zend_string_alloc(encoded_length, 0);
             simdutf::binary_to_base64(p, len, ZSTR_VAL(output_string), options);
         }
-        php_stream_mmap_unmap(stream);
+        simdjson_stream_mmap_unmap(&mapping);
     } else {
         if (UNEXPECTED((str = simdjson_stream_copy_to_mem<false>(stream, ssbuf.sb.st_size, &len)) == NULL)) {
             RETURN_EMPTY_STRING(); // return false?
