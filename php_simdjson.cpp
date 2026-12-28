@@ -140,11 +140,11 @@ template <bool with_padding> static char *simdjson_stream_copy_to_mem(php_stream
      * number of bytes that we can read.  In order to avoid an upsize followed
      * by a downsize of the buffer, overestimate by the CHUNK_SIZE size (which is
      * 8K).  */
-    if (size > 0) {
-        buflen = ZEND_MM_ALIGNED_SIZE(MAX(size - src->position, 0)) + CHUNK_SIZE;
-    } else {
-        buflen = CHUNK_SIZE;
+    size_t remaining = 0;
+    if (src->position >= 0 && (uint64_t)src->position < size) {
+        remaining = size - (size_t)src->position;
     }
+    buflen = ZEND_MM_ALIGNED_SIZE(remaining) + CHUNK_SIZE;
 
     result = (char*) emalloc(buflen);
     ptr = result;
