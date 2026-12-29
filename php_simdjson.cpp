@@ -51,6 +51,8 @@ zend_string *simdjson_json_serialize;
 
 ZEND_DECLARE_MODULE_GLOBALS(simdjson);
 
+static int le_simdjson_parser = 0;
+
 #define SIMDJSON_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(simdjson, v)
 
 #define SIMDJSON_CAPACITY_RECLAIM_THRESHOLD 1024 * 1024 * 1 // 1MB
@@ -72,6 +74,37 @@ static simdjson_php_parser *simdjson_get_reused_parser() {
         ZEND_ASSERT(parser != NULL);
     }
     return parser;
+}
+
+static ZEND_RSRC_DTOR_FUNC(simdjson_parser_dtor) {
+    simdjson_php_parser *parser = (simdjson_php_parser *)res->ptr;
+    res->ptr = NULL;
+    if (parser != NULL) {
+        php_simdjson_free_parser(parser);
+    }
+}
+
+static simdjson_php_parser *simdjson_create_parser_owned(zend_resource **resource) {
+    // Register an empty resource before allocating the parser. If registration
+    // bails out, no malloc-backed parser exists to leak. The resource destructor
+    // owns the parser until normal cleanup or request shutdown.
+    *resource = zend_register_resource(NULL, le_simdjson_parser);
+    if (*resource == NULL) {
+        return NULL;
+    }
+
+    simdjson_php_parser *parser = php_simdjson_create_parser();
+    if (parser == NULL) {
+        zend_list_delete(*resource);
+        *resource = NULL;
+        return NULL;
+    }
+    (*resource)->ptr = parser;
+    return parser;
+}
+
+static void simdjson_free_parser_owned(zend_resource *resource) {
+    zend_list_delete(resource);
 }
 
 PHP_SIMDJSON_API struct simdjson_php_parser *php_simdjson_get_default_singleton_parser(void) {
@@ -204,9 +237,10 @@ PHP_FUNCTION(simdjson_validate) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(ZSTR_LEN(json))) {
         error = php_simdjson_validate(simdjson_get_reused_parser(), json, depth);
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_validate(simdjson_php_parser, json, depth);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     if (error) {
@@ -241,9 +275,10 @@ PHP_FUNCTION(simdjson_decode) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(ZSTR_LEN(json))) {
         error = php_simdjson_parse(simdjson_get_reused_parser(), json, return_value, associative, depth);
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_parse(simdjson_php_parser, json, return_value, associative, depth);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     if (UNEXPECTED(error)) {
@@ -324,9 +359,10 @@ PHP_FUNCTION(simdjson_decode_from_stream) {
         if (SIMDJSON_SHOULD_REUSE_PARSER(len)) {
             error = php_simdjson_parse_buffer(simdjson_get_reused_parser(), json, len, return_value, associative, depth);
         } else {
-            simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+            zend_resource *parser_resource;
+            simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
             error = php_simdjson_parse_buffer(simdjson_php_parser, json, len, return_value, associative, depth);
-            php_simdjson_free_parser(simdjson_php_parser);
+            simdjson_free_parser_owned(parser_resource);
         }
 
         if (UNEXPECTED(error)) {
@@ -347,9 +383,10 @@ standard_decoding:
     if (p != NULL) {
         // No need to call simdjson_simple_decode as we mmap only files bigger that 1 MB
         // Also we don't need to check if we should reuse parser
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_parse_buffer(simdjson_php_parser, p, len, return_value, associative, depth);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
         php_stream_mmap_unmap(stream);
     } else {
         if ((json = simdjson_stream_copy_to_mem<true>(stream, ssbuf.sb.st_size, &len)) == NULL) {
@@ -365,9 +402,10 @@ standard_decoding:
         if (SIMDJSON_SHOULD_REUSE_PARSER(len)) {
             error = php_simdjson_parse_buffer(simdjson_get_reused_parser(), json, len, return_value, associative, depth);
         } else {
-            simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+            zend_resource *parser_resource;
+            simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
             error = php_simdjson_parse_buffer(simdjson_php_parser, json, len, return_value, associative, depth);
-            php_simdjson_free_parser(simdjson_php_parser);
+            simdjson_free_parser_owned(parser_resource);
         }
 
         efree(json);
@@ -500,9 +538,10 @@ PHP_FUNCTION(simdjson_decode_from_input) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(len)) {
         error = php_simdjson_parse_buffer(simdjson_get_reused_parser(), json, len, return_value, associative, depth);
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_parse_buffer(simdjson_php_parser, json, len, return_value, associative, depth);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     efree(json);
@@ -535,9 +574,10 @@ PHP_FUNCTION(simdjson_key_value) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(ZSTR_LEN(json))) {
         error = php_simdjson_key_value(simdjson_get_reused_parser(), json, ZSTR_VAL(key), return_value, associative, depth);
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_key_value(simdjson_php_parser, json, ZSTR_VAL(key), return_value, associative, depth);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     if (UNEXPECTED(error)) {
@@ -564,9 +604,10 @@ PHP_FUNCTION(simdjson_key_count) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(ZSTR_LEN(json))) {
         error = php_simdjson_key_count(simdjson_get_reused_parser(), json, ZSTR_VAL(key), return_value);
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_key_count(simdjson_php_parser, json, ZSTR_VAL(key), return_value);
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     if (UNEXPECTED(error)) {
@@ -594,9 +635,10 @@ PHP_FUNCTION(simdjson_key_exists) {
     if (SIMDJSON_SHOULD_REUSE_PARSER(ZSTR_LEN(json))) {
         error = php_simdjson_key_exists(simdjson_get_reused_parser(), json, ZSTR_VAL(key));
     } else {
-        simdjson_php_parser *simdjson_php_parser = php_simdjson_create_parser();
+        zend_resource *parser_resource;
+        simdjson_php_parser *simdjson_php_parser = simdjson_create_parser_owned(&parser_resource);
         error = php_simdjson_key_exists(simdjson_php_parser, json, ZSTR_VAL(key));
-        php_simdjson_free_parser(simdjson_php_parser);
+        simdjson_free_parser_owned(parser_resource);
     }
 
     switch (error) {
@@ -1135,6 +1177,12 @@ static sapi_post_entry simdjson_post_entry = {
 /** {{{ PHP_MINIT_FUNCTION
 */
 PHP_MINIT_FUNCTION (simdjson) {
+    le_simdjson_parser = zend_register_list_destructors_ex(
+        simdjson_parser_dtor, NULL, "simdjson parser", module_number);
+    if (le_simdjson_parser == FAILURE) {
+        return FAILURE;
+    }
+
 #if PHP_VERSION_ID >= 80200
     SIMDJSON_NEW_INTERNED_STRING(simdjson_json_empty_array, "[]");
 #endif
