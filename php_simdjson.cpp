@@ -182,9 +182,6 @@ static bool simdjson_stream_mmap(php_stream *stream, zend_off_t file_size, simdj
         return false;
     }
 
-    if (php_stream_can_cast(stream, PHP_STREAM_AS_FD) != SUCCESS) {
-        return false;
-    }
     int fd = -1;
     if (php_stream_cast(stream, PHP_STREAM_AS_FD, (void **)&fd, 0) != SUCCESS || fd < 0) {
         return false;
