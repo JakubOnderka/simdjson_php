@@ -594,9 +594,44 @@ static void simdjson_create_array(simdjson_php_parser *parser, simdjson::dom::el
                 break;
             }
 
+            /* Per-field type dispatch: in real payloads (twitter.json style) the
+             * overwhelming majority of object field values are scalars, usually
+             * strings, and each one used to pay a recursive call into
+             * simdjson_create_array with its own dispatch. Scalars are written
+             * straight into the zval here. No head guard (probing the first
+             * field's type to pick a loop variant) is used: object field values
+             * are scalar-dominated no matter what type the first field has, and
+             * the guarded variant measured strictly worse. */
             for (simdjson::dom::key_value_pair field : json_object) {
                 zval array_element;
-                simdjson_create_array(parser, field.value, &array_element);
+                const simdjson::dom::element value = field.value;
+                {
+                    switch (value.type()) {
+                        case simdjson::dom::element_type::STRING: {
+                            std::string_view str = value.get_string().value_unsafe();
+                            simdjson_set_zval_to_string(&array_element, str.data(), str.size());
+                            break;
+                        }
+                        case simdjson::dom::element_type::INT64:
+                            simdjson_set_zval_to_int64(&array_element, value.get_int64().value_unsafe());
+                            break;
+                            /* UINT64 is used for positive values exceeding INT64_MAX */
+                        case simdjson::dom::element_type::UINT64:
+                            ZVAL_DOUBLE(&array_element, (double) value.get_uint64().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::DOUBLE:
+                            ZVAL_DOUBLE(&array_element, value.get_double().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::BOOL:
+                            ZVAL_BOOL(&array_element, value.get_bool().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::NULL_VALUE:
+                            ZVAL_NULL(&array_element);
+                            break;
+                        default:
+                            simdjson_create_array(parser, value, &array_element);
+                    }
+                }
                 simdjson_add_key_to_symtable(ht, field.key.data(), field.key.size(), &array_element, parser);
             }
             break;
@@ -685,6 +720,10 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
                 break;
             }
 
+            /* Per-field type dispatch, mirror of the associative materializer:
+             * scalar field values (mostly strings in typical JSON) skip the
+             * recursive call into simdjson_create_object. Scalar arms cannot
+             * fail, so the error plumbing only applies to the recursive path. */
             for (simdjson::dom::key_value_pair field : json_object) {
                 const char *data = field.key.data();
                 size_t size = field.key.size();
@@ -694,12 +733,42 @@ static simdjson_php_error_code simdjson_create_object(simdjson_php_parser *parse
                     /* Use a number that won't be in the simdjson bindings */
                     return SIMDJSON_PHP_ERR_INVALID_PHP_PROPERTY;
                 }
+
                 zval value;
-                simdjson_php_error_code error = simdjson_create_object(parser, field.value, &value);
-                if (UNEXPECTED(error)) {
-                    zval_ptr_dtor(return_value);
-                    ZVAL_NULL(return_value);
-                    return error;
+                const simdjson::dom::element element_value = field.value;
+                {
+                    switch (element_value.type()) {
+                        case simdjson::dom::element_type::STRING: {
+                            std::string_view str = element_value.get_string().value_unsafe();
+                            simdjson_set_zval_to_string(&value, str.data(), str.size());
+                            break;
+                        }
+                        case simdjson::dom::element_type::INT64:
+                            simdjson_set_zval_to_int64(&value, element_value.get_int64().value_unsafe());
+                            break;
+                            /* UINT64 is used for positive values exceeding INT64_MAX */
+                        case simdjson::dom::element_type::UINT64:
+                            ZVAL_DOUBLE(&value, (double) element_value.get_uint64().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::DOUBLE:
+                            ZVAL_DOUBLE(&value, element_value.get_double().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::BOOL:
+                            ZVAL_BOOL(&value, element_value.get_bool().value_unsafe());
+                            break;
+                        case simdjson::dom::element_type::NULL_VALUE:
+                            ZVAL_NULL(&value);
+                            break;
+                        default:
+                            {
+                                simdjson_php_error_code error = simdjson_create_object(parser, element_value, &value);
+                                if (UNEXPECTED(error)) {
+                                    zval_ptr_dtor(return_value);
+                                    ZVAL_NULL(return_value);
+                                    return error;
+                                }
+                            }
+                    }
                 }
 
                 simdjson_add_key_to_object(ht, data, size, &value, parser);
