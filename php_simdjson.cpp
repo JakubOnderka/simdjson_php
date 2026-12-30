@@ -197,7 +197,19 @@ static bool simdjson_stream_mmap(php_stream *stream, zend_off_t file_size, simdj
     if (mapped_len == 0) {
         return false;
     }
-    const size_t total_size = file_size_bytes + simdjson::SIMDJSON_PADDING;
+
+    // The parser reads up to simdjson::SIMDJSON_PADDING bytes past the end of the
+    // mapped data. The kernel zero-fills the remainder of the last page of a file
+    // mapping, so when the file size is not a page multiple and that remainder is
+    // at least SIMDJSON_PADDING bytes, the file mapping is already safely padded
+    // and can be mapped directly. Otherwise (page-multiple size, or the padding
+    // would cross the end of the mapping) reserve readable zero-filled padding
+    // first; the MAP_FIXED file mapping then replaces only the file portion,
+    // leaving the trailing anonymous pages intact.
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const size_t last_page_bytes = page_size > 0 ? file_size_bytes % (size_t)page_size : 0;
+    const bool mapping_pre_padded = page_size > 0 && last_page_bytes != 0
+        && last_page_bytes + simdjson::SIMDJSON_PADDING <= (size_t)page_size;
 
     // Register tracking before mapping so a bailout cannot leave an untracked mapping.
     simdjson_mapping_node *node = (simdjson_mapping_node *)emalloc(sizeof(*node));
@@ -212,30 +224,41 @@ static bool simdjson_stream_mmap(php_stream *stream, zend_off_t file_size, simdj
         return false;
     }
 
-    // Reserve readable zero-filled padding after the file mapping. MAP_FIXED
-    // replaces only the file portion, leaving the trailing anonymous pages intact.
-    void *anonymous = mmap(nullptr, total_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (anonymous == MAP_FAILED) {
-        simdjson_stream_mapping_clear(mapping);
-        return false;
+    void *file;
+    size_t address_len;
+    if (mapping_pre_padded) {
+        file = mmap(nullptr, file_size_bytes, PROT_READ, MAP_SHARED, fd, 0);
+        address_len = file_size_bytes;
+    } else {
+        const size_t total_size = file_size_bytes + simdjson::SIMDJSON_PADDING;
+        void *anonymous = mmap(nullptr, total_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (anonymous == MAP_FAILED) {
+            simdjson_stream_mapping_clear(mapping);
+            return false;
+        }
+        file = mmap(anonymous, file_size_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+        if (file == MAP_FAILED) {
+            munmap(anonymous, total_size);
+            simdjson_stream_mapping_clear(mapping);
+            return false;
+        }
+        address_len = total_size;
     }
-    void *file = mmap(anonymous, file_size_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
     if (file == MAP_FAILED) {
-        munmap(anonymous, total_size);
         simdjson_stream_mapping_clear(mapping);
         return false;
     }
 
     node->address = file;
-    node->address_len = total_size;
+    node->address_len = address_len;
 
     mapping->address = file;
-    mapping->address_len = total_size;
+    mapping->address_len = address_len;
     mapping->data = (const char *)file + offset;
     mapping->len = mapped_len;
 
 #if defined(MADV_SEQUENTIAL)
-    madvise(file, total_size, MADV_SEQUENTIAL);
+    madvise(file, address_len, MADV_SEQUENTIAL);
 #endif
 
     // Leave the stream at the end of the mapped input. Mapping cleanup only
