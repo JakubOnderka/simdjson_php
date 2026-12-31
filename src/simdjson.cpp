@@ -1,4 +1,4 @@
-/* auto-generated on 2026-12-24 19:48:58 +0100. version 5.6.0 Do not edit! */
+/* auto-generated on 2026-12-31 10:43:45 +0100. version 5.6.1 Do not edit! */
 /* including simdjson.cpp:  */
 /* begin file simdjson.cpp */
 #define SIMDJSON_SRC_SIMDJSON_CPP
@@ -3301,6 +3301,11 @@ template<typename T>
 concept constructible_from_string_view = std::is_constructible_v<T, std::string_view>
                                         && !std::is_same_v<T, std::string_view>
                                         && std::is_default_constructible_v<T>
+#if SIMDJSON_STATIC_REFLECTION
+                                        // In C++20, T(sv) initializes the first member of an aggregate: such
+                                        // a structure is deserialized member by member, not as a string.
+                                        && !(std::is_aggregate_v<T> && std::is_class_v<T>)
+#endif // SIMDJSON_STATIC_REFLECTION
                                         && !optional_type<T>;
 
 #if SIMDJSON_SUPPORTS_CHAR8_T
@@ -3314,6 +3319,9 @@ concept constructible_from_u8string_view = std::is_constructible_v<T, std::u8str
                                         && !std::is_same_v<T, std::u8string_view>
                                         && !std::is_constructible_v<T, std::string_view>
                                         && std::is_default_constructible_v<T>
+#if SIMDJSON_STATIC_REFLECTION
+                                        && !(std::is_aggregate_v<T> && std::is_class_v<T>)
+#endif // SIMDJSON_STATIC_REFLECTION
                                         && !optional_type<T>;
 #endif // SIMDJSON_SUPPORTS_CHAR8_T
 
@@ -14517,6 +14525,8 @@ enum class tape_type {
 #endif // SIMDJSON_INTERNAL_TAPE_TYPE_H
 /* end file simdjson/internal/tape_type.h */
 
+#include <utility>
+
 #endif // SIMDJSON_SRC_GENERIC_STAGE2_DEPENDENCIES_H
 /* end file generic/stage2/dependencies.h */
 
@@ -16819,6 +16829,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -16859,7 +16876,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -17722,13 +17739,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -17856,7 +17878,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -17965,6 +17988,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -17988,11 +18028,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -18008,76 +18045,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -22470,9 +22495,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -22485,16 +22507,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -22531,14 +22543,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -22554,18 +22558,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -23325,6 +23317,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -23352,7 +23361,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -23385,19 +23394,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -23489,6 +23486,13 @@ namespace arm64 {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -23539,6 +23543,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -23571,48 +23578,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -23661,7 +23662,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -23707,40 +23708,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -23748,30 +23739,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -23879,7 +23917,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -23907,14 +23945,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -24088,15 +24126,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -25227,6 +25265,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -25267,7 +25312,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -26130,13 +26175,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -26264,7 +26314,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -26373,6 +26424,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -26396,11 +26464,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -26416,76 +26481,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -30717,9 +30770,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -30732,16 +30782,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -30778,14 +30818,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -30801,18 +30833,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -31572,6 +31592,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -31599,7 +31636,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -31632,19 +31669,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -31736,6 +31761,13 @@ namespace haswell {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -31786,6 +31818,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -31818,48 +31853,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -31908,7 +31937,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -31954,40 +31983,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -31995,30 +32014,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -32126,7 +32192,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -32154,14 +32220,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -32310,15 +32376,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -32862,8 +32928,8 @@ namespace simd {
     simdjson_inline simd8<uint8_t> gt_bits(const simd8<uint8_t> other) const { return this->saturating_sub(other); }
     // Same as <, but only guarantees true is nonzero (< guarantees true = -1)
     simdjson_inline simd8<uint8_t> lt_bits(const simd8<uint8_t> other) const { return other.saturating_sub(*this); }
-    simdjson_inline uint64_t operator<=(const simd8<uint8_t> other) const { return other.max_val(*this) == other; }
-    simdjson_inline uint64_t operator>=(const simd8<uint8_t> other) const { return other.min_val(*this) == other; }
+    simdjson_inline uint64_t operator<=(const simd8<uint8_t> other) const { return _mm512_cmple_epu8_mask(*this, other); }
+    simdjson_inline uint64_t operator>=(const simd8<uint8_t> other) const { return _mm512_cmpge_epu8_mask(*this, other); }
     simdjson_inline simd8<bool> operator>(const simd8<uint8_t> other) const { return this->gt_bits(other).any_bits_set(); }
     simdjson_inline simd8<bool> operator<(const simd8<uint8_t> other) const { return this->lt_bits(other).any_bits_set(); }
 
@@ -33429,6 +33495,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -33469,7 +33542,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -34332,13 +34405,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -34466,7 +34544,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -34575,6 +34654,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -34598,11 +34694,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -34618,76 +34711,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -36079,8 +36160,8 @@ namespace simd {
     simdjson_inline simd8<uint8_t> gt_bits(const simd8<uint8_t> other) const { return this->saturating_sub(other); }
     // Same as <, but only guarantees true is nonzero (< guarantees true = -1)
     simdjson_inline simd8<uint8_t> lt_bits(const simd8<uint8_t> other) const { return other.saturating_sub(*this); }
-    simdjson_inline uint64_t operator<=(const simd8<uint8_t> other) const { return other.max_val(*this) == other; }
-    simdjson_inline uint64_t operator>=(const simd8<uint8_t> other) const { return other.min_val(*this) == other; }
+    simdjson_inline uint64_t operator<=(const simd8<uint8_t> other) const { return _mm512_cmple_epu8_mask(*this, other); }
+    simdjson_inline uint64_t operator>=(const simd8<uint8_t> other) const { return _mm512_cmpge_epu8_mask(*this, other); }
     simdjson_inline simd8<bool> operator>(const simd8<uint8_t> other) const { return this->gt_bits(other).any_bits_set(); }
     simdjson_inline simd8<bool> operator<(const simd8<uint8_t> other) const { return this->lt_bits(other).any_bits_set(); }
 
@@ -38986,9 +39067,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -39001,16 +39079,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -39047,14 +39115,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -39070,18 +39130,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -39841,6 +39889,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -39868,7 +39933,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -39901,19 +39966,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -40005,6 +40058,13 @@ namespace icelake {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -40055,6 +40115,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -40087,48 +40150,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -40177,7 +40234,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -40223,40 +40280,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -40264,30 +40311,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -40395,7 +40489,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -40423,14 +40517,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -40628,15 +40722,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -41868,6 +41962,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -41908,7 +42009,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -42771,13 +42872,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -42905,7 +43011,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -43014,6 +43121,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -43037,11 +43161,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -43057,76 +43178,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -47457,9 +47566,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -47472,16 +47578,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -47518,14 +47614,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -47541,18 +47629,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -48312,6 +48388,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -48339,7 +48432,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -48372,19 +48465,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -48476,6 +48557,13 @@ namespace ppc64 {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -48526,6 +48614,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -48558,48 +48649,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -48648,7 +48733,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -48694,40 +48779,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -48735,30 +48810,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -48866,7 +48988,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -48894,14 +49016,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -49023,15 +49145,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -50599,6 +50721,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -50639,7 +50768,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -51502,13 +51631,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -51636,7 +51770,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -51745,6 +51880,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -51768,11 +51920,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -51788,76 +51937,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -56523,9 +56660,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -56538,16 +56672,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -56584,14 +56708,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -56607,18 +56723,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -57378,6 +57482,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -57405,7 +57526,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -57438,19 +57559,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -57542,6 +57651,13 @@ namespace westmere {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -57592,6 +57708,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -57624,48 +57743,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -57714,7 +57827,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -57760,40 +57873,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -57801,30 +57904,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -57932,7 +58082,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -57960,14 +58110,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -58121,15 +58271,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -59188,6 +59338,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -59228,7 +59385,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -60091,13 +60248,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -60225,7 +60387,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -60334,6 +60497,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -60357,11 +60537,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -60377,76 +60554,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -64604,9 +64769,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -64619,16 +64781,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -64665,14 +64817,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -64688,18 +64832,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -65459,6 +65591,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -65486,7 +65635,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -65519,19 +65668,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -65623,6 +65760,13 @@ namespace lasx {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -65673,6 +65817,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -65705,48 +65852,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -65795,7 +65936,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -65841,40 +65982,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -65882,30 +66013,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -66013,7 +66191,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -66041,14 +66219,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -66168,15 +66346,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -67206,6 +67384,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -67246,7 +67431,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -68109,13 +68294,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -68243,7 +68433,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -68352,6 +68543,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -68375,11 +68583,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -68395,76 +68600,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -72581,9 +72774,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -72596,16 +72786,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -72642,14 +72822,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -72665,18 +72837,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -73436,6 +73596,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -73463,7 +73640,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -73496,19 +73673,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -73600,6 +73765,13 @@ namespace lsx {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -73650,6 +73822,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -73682,48 +73857,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -73772,7 +73941,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -73818,40 +73987,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -73859,30 +74018,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -73990,7 +74196,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -74018,14 +74224,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -74149,15 +74355,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -75227,6 +75433,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -75267,7 +75480,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -76130,13 +76343,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -76264,7 +76482,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -76373,6 +76592,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -76396,11 +76632,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -76416,76 +76649,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -81042,9 +81263,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -81057,16 +81275,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -81103,14 +81311,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -81126,18 +81326,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -81897,6 +82085,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -81924,7 +82129,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -81957,19 +82162,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -82061,6 +82254,13 @@ namespace rvv_vls {
 namespace {
 namespace stage2 {
 
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
+
 template <bool UNPADDED>
 struct tape_builder_impl {
   /** Called when a non-empty document starts. */
@@ -82111,6 +82311,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -82143,48 +82346,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -82233,7 +82430,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -82279,40 +82476,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -82320,30 +82507,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -82451,7 +82685,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -82479,14 +82713,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -82604,15 +82838,15 @@ simdjson_warn_unused bool implementation::validate_utf8(const char *buf, size_t 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
@@ -83300,6 +83534,13 @@ public:
   std::unique_ptr<bool[]> is_array{};
   /** Document passed to stage 2 */
   dom::document *doc{};
+  /**
+   * The string buffer and the tape of doc, so that stage 2 needs one load instead of two for every string, array
+   * and object. Stage 2 sets them for each document. They are not valid afterwards, because the document can be
+   * moved, enlarged by another parser, or destroyed.
+   */
+  const uint8_t *string_buf{};
+  uint64_t *tape{};
 
   inline dom_parser_implementation() noexcept;
   inline dom_parser_implementation(dom_parser_implementation &&other) noexcept;
@@ -83340,7 +83581,7 @@ inline simdjson_warn_unused error_code dom_parser_implementation::set_capacity(s
     return CAPACITY; // overflow, only happen on legacy 32-bit systems with very large capacity
   }
   size_t max_structures = rounded_capacity + 9;
-  if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
+  if(max_structures > size_t(PTRDIFF_MAX) / sizeof(uint32_t)) { return CAPACITY; }
   // Allocate before releasing the current buffer so that, on failure, the
   // implementation keeps its previous buffer and capacity. Otherwise a parser
   // that still believes it has room skips reallocation and stage 1 rejects
@@ -84203,13 +84444,18 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
   while (parse_digit(*p, i)) { p++; }
 }
 
+// Returns false if there is no digit.
 SIMDJSON_NO_SANITIZE_UNDEFINED
-simdjson_inline void parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
+simdjson_inline bool parse_float_integer_digits(const uint8_t *&p, uint64_t &i,
                                                 bool &leading_zero) {
-  if (!parse_digit(*p, i)) { leading_zero = true; return; }
+  if (!parse_digit(*p, i)) {
+    leading_zero = true;
+    return false;
+  }
   p++;
   leading_zero = (i == 0);
   while (parse_digit(*p, i)) { p++; }
+  return true;
 }
 
 // Consumes a run of digits and returns its value.
@@ -84337,7 +84583,8 @@ simdjson_inline bool check_if_integer(const uint8_t *const src, size_t max_lengt
   return true;
 }
 
-simdjson_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
+// Out of line, because only very long numbers need it.
+simdjson_never_inline size_t significant_digits(const uint8_t * start_digits, size_t digit_count) {
   // It is possible that the integer had an overflow.
   // We have to handle the case where we have 0.0000somenumber.
   const uint8_t *start = start_digits;
@@ -84446,6 +84693,23 @@ simdjson_unused simdjson_inline simdjson_result<bool> is_integer(const uint8_t *
 simdjson_unused simdjson_inline simdjson_result<number_type> get_number_type(const uint8_t *) noexcept { return number_type::signed_integer; }
 #else
 
+// Whether an integer with at least 19 digits does not fit in int64_t (negative) or uint64_t (positive).
+// i is its value modulo 2^64.
+simdjson_inline bool is_big_integer(const uint8_t *const src, bool negative, size_t digit_count, uint64_t i) {
+  if (negative) {
+    return digit_count > 19 || i > uint64_t(INT64_MAX) + 1;
+  }
+  // Positive overflow check:
+  // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
+  //   biggest uint64_t.
+  // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
+  //   than 1,553,255,926,290,448,384.
+  // - That is smaller than the smallest possible 20-digit number the user could write:
+  //   10,000,000,000,000,000,000.
+  // - Therefore, a 20 digit number starting with 1 is overflow if i is less than or equal to INT64_MAX.
+  return digit_count > 20 || (digit_count == 20 && (*src != '1' || i <= uint64_t(INT64_MAX)));
+}
+
 // parse the number at src
 // define JSON_TEST_NUMBERS for unit testing
 //
@@ -84469,11 +84733,8 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   // PERF NOTE: we don't use is_made_of_eight_digits_fast because large integers like 123456789 are rare
   const uint8_t *const start_digits = p;
   uint64_t i = 0;
-  while (parse_digit(*p, i)) { p++; }
-
-  // Optimization note: size_t is expected to be unsigned.
-  size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0) {
+  bool leading_zero;
+  if (simdjson_unlikely(!parse_float_integer_digits(p, i, leading_zero))) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -84489,76 +84750,64 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     return INVALID_NUMBER(src);
   }
   // Leading zero must be solo before '.', 'e'/'E', or end of number.
-  if ('0' == *start_digits && digit_count > 1) {
+  if (simdjson_unlikely(leading_zero && p != start_digits + 1)) {
     return INVALID_NUMBER(src);
   }
 
   //
   // Handle floats if there is a . or e (or both)
   //
-  int64_t exponent = 0;
-  bool is_float = false;
-  if ('.' == *p) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = size_t(p - start_digits); // used later to guard against overflows
+  uint8_t c = *p;
+  const bool decimal_point = c == '.';
+  // The decimal point comes first, so that decimal numbers do not need the lookup that ends an integer.
+  if (decimal_point || jsoncharutils::is_not_structural_or_whitespace(c)) {
+    int64_t exponent = 0;
+    if (decimal_point) {
+      ++p;
+      SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
+      c = *p;
+    }
+    // The digits and the decimal point, without the exponent: used later to guard against overflows.
+    const size_t digit_count = size_t(p - start_digits);
+    if (c == 'e' || c == 'E') {
+      ++p;
+      SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+    } else if (simdjson_unlikely(!decimal_point)) {
+      // A malformed integer such as 1x. If it is also too big, that is the error to report.
+      if (digit_count >= 19 && is_big_integer(src, negative, digit_count, i)) {
+        return BIGINT_NUMBER(src);
+      }
+      return INVALID_NUMBER(src);
+    }
+    if (jsoncharutils::is_not_structural_or_whitespace(*p)) {
+      return INVALID_NUMBER(src);
+    }
+    return write_float(src, negative, i, start_digits, digit_count, exponent, writer);
   }
-  if (('e' == *p) || ('E' == *p)) {
-    is_float = true;
-    ++p;
-    SIMDJSON_TRY( parse_exponent(src, p, exponent) );
+
+  const size_t digit_count = size_t(p - start_digits);
+  // Every integer of up to 18 digits fits in an int64_t.
+  if (simdjson_unlikely(digit_count >= 19)) {
+    if (is_big_integer(src, negative, digit_count, i)) {
+      return BIGINT_NUMBER(src);
+    }
+    if (!negative && i > uint64_t(INT64_MAX)) {
+      WRITE_UNSIGNED(i, src, writer);
+      return SUCCESS;
+    }
   }
-  if (is_float) {
-    const bool dirty_end = jsoncharutils::is_not_structural_or_whitespace(*p);
-    SIMDJSON_TRY( write_float(src, negative, i, start_digits, digit_count, exponent, writer) );
-    if (dirty_end) { return INVALID_NUMBER(src); }
+
+#if SIMDJSON_MINUS_ZERO_AS_FLOAT
+  if (i == 0 && negative) {
+    // We have to write -0.0 instead of 0
+    WRITE_DOUBLE(-0.0, src, writer);
     return SUCCESS;
   }
-
-  // The longest negative 64-bit number is 19 digits.
-  // The longest positive 64-bit number is 20 digits.
-  // We do it this way so we don't trigger this branch unless we must.
-  size_t longest_digit_count = negative ? 19 : 20;
-  if (digit_count > longest_digit_count) { return BIGINT_NUMBER(src); }
-  if (digit_count == longest_digit_count) {
-    if (negative) {
-      // Anything negative above INT64_MAX+1 is invalid
-      if (i > uint64_t(INT64_MAX)+1) { return BIGINT_NUMBER(src);  }
-      WRITE_INTEGER(~i+1, src, writer);
-      if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
-      return SUCCESS;
-    // Positive overflow check:
-    // - A 20 digit number starting with 2-9 is overflow, because 18,446,744,073,709,551,615 is the
-    //   biggest uint64_t.
-    // - A 20 digit number starting with 1 is overflow if it is less than INT64_MAX.
-    //   If we got here, it's a 20 digit number starting with the digit "1".
-    // - If a 20 digit number starting with 1 overflowed (i*10+digit), the result will be smaller
-    //   than 1,553,255,926,290,448,384.
-    // - That is smaller than the smallest possible 20-digit number the user could write:
-    //   10,000,000,000,000,000,000.
-    // - Therefore, if the number is positive and lower than that, it's overflow.
-    // - The value we are looking at is less than or equal to INT64_MAX.
-    //
-    }  else if (src[0] != uint8_t('1') || i <= uint64_t(INT64_MAX)) { return BIGINT_NUMBER(src); }
-  }
-
-  // Write unsigned if it does not fit in a signed integer.
-  if (i > uint64_t(INT64_MAX)) {
-    WRITE_UNSIGNED(i, src, writer);
-  } else {
-#if SIMDJSON_MINUS_ZERO_AS_FLOAT
-    if(i == 0 && negative) {
-      // We have to write -0.0 instead of 0
-      WRITE_DOUBLE(-0.0, src, writer);
-    } else {
-      WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
-    }
-#else
-  WRITE_INTEGER(negative ? (~i+1) : i, src, writer);
 #endif
-  }
-  if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return INVALID_NUMBER(src); }
+  // Negates i if the number is negative. GCC can turn a selection on the sign into a branch, which mispredicts when
+  // the signs are mixed.
+  const uint64_t sign = 0 - uint64_t(negative);
+  WRITE_INTEGER((i ^ sign) - sign, src, writer);
   return SUCCESS;
 }
 
@@ -86552,6 +86801,23 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string(const uint8_t *src, u
   }
 }
 
+// The end of a string within the final SIMDJSON_PADDING bytes: copies what remains into a
+// space-padded scratch (spaces are neither quote nor backslash, so they do not
+// disturb matching) and lets the regular parser finish from there. The closing
+// quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
+// the chunk starting at some offset <= remaining and reads at most
+// BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
+// We size at 3x for a comfortable margin (the unicode look-ahead reads a few
+// extra bytes past an escape).
+// Out of line, because only the last strings of a document need it, and the buffer.
+simdjson_warn_unused simdjson_never_inline uint8_t *parse_string_tail(const uint8_t *src, uint8_t *dst, bool allow_replacement, const uint8_t *buf_end) {
+  uint8_t scratch[SIMDJSON_PADDING * 3];
+  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
+  std::memset(scratch, ' ', sizeof(scratch));
+  std::memcpy(scratch, src, remaining);
+  return parse_string(scratch, dst, allow_replacement);
+}
+
 /**
  * Bounds-safe variant of parse_string for input buffers that are NOT padded to
  * len + SIMDJSON_PADDING bytes. `buf_end` is one past the last readable input
@@ -86579,7 +86845,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
   // chunk start. The +12 margin ensures that even on kernels where
   // BYTES_PROCESSED == SIMDJSON_PADDING (e.g. icelake) the 4-byte read stays
   // in-bounds. The scratch fallback (3*PAD) is already safe.
-  while (src + SIMDJSON_PADDING + 12 <= buf_end) {
+  while (simdjson_likely(src + SIMDJSON_PADDING + 12 <= buf_end)) {
     auto b = backslash_and_quote{};
     auto bs_quote = b.copy_and_find(src, dst);
     if (bs_quote.has_quote_first()) {
@@ -86612,19 +86878,7 @@ simdjson_warn_unused simdjson_inline uint8_t *parse_string_safe(const uint8_t *s
       dst += backslash_and_quote::BYTES_PROCESSED;
     }
   }
-  // Within the final SIMDJSON_PADDING bytes: copy what remains into a
-  // space-padded scratch (spaces are neither quote nor backslash, so they do not
-  // disturb matching) and let the regular parser finish from there. The closing
-  // quote is within `remaining` (< SIMDJSON_PADDING), so parse_string finds it in
-  // the chunk starting at some offset <= remaining and reads at most
-  // BYTES_PROCESSED (<= SIMDJSON_PADDING) further -- i.e. under 2*SIMDJSON_PADDING.
-  // We size at 3x for a comfortable margin (the unicode look-ahead reads a few
-  // extra bytes past an escape).
-  uint8_t scratch[SIMDJSON_PADDING * 3];
-  const size_t remaining = size_t(buf_end - src); // < SIMDJSON_PADDING
-  std::memset(scratch, ' ', sizeof(scratch));
-  std::memcpy(scratch, src, remaining);
-  return parse_string(scratch, dst, allow_replacement);
+  return parse_string_tail(src, dst, allow_replacement, buf_end);
 }
 
 simdjson_warn_unused simdjson_inline uint8_t *parse_wobbly_string(const uint8_t *src, uint8_t *dst) {
@@ -87223,9 +87477,6 @@ struct tape_writer {
   /** Write a double value to tape. */
   simdjson_inline void append_double(double value) noexcept;
 
-  /** Write a big integer (as string) to tape. src points to first digit, len is byte count. */
-  simdjson_inline void append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept;
-
   /**
    * Append a tape entry (an 8-bit type,and 56 bits worth of value).
    */
@@ -87238,16 +87489,6 @@ struct tape_writer {
    * container ends.
    */
   simdjson_inline void skip() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a large u64 or i64.
-   */
-  simdjson_inline void skip_large_integer() noexcept;
-
-  /**
-   * Skip the number of tape entries necessary to write a double.
-   */
-  simdjson_inline void skip_double() noexcept;
 
   /**
    * Write a value to a known location on tape.
@@ -87284,14 +87525,6 @@ simdjson_inline void tape_writer::skip() noexcept {
   next_tape_loc++;
 }
 
-simdjson_inline void tape_writer::skip_large_integer() noexcept {
-  next_tape_loc += 2;
-}
-
-simdjson_inline void tape_writer::skip_double() noexcept {
-  next_tape_loc += 2;
-}
-
 simdjson_inline void tape_writer::append(uint64_t val, internal::tape_type t) noexcept {
   *next_tape_loc = val | ((uint64_t(char(t))) << 56);
   next_tape_loc++;
@@ -87307,18 +87540,6 @@ simdjson_inline void tape_writer::append2(uint64_t val, T val2, internal::tape_t
 
 simdjson_inline void tape_writer::write(uint64_t &tape_loc, uint64_t val, internal::tape_type t) noexcept {
   tape_loc = val | ((uint64_t(char(t))) << 56);
-}
-
-simdjson_inline void tape_writer::append_bigint(const uint8_t *src, size_t len, uint8_t *&string_buf) noexcept {
-  // Write to string buffer: [4-byte LE length][digits][null]
-  uint32_t str_len = uint32_t(len);
-  memcpy(string_buf, &str_len, sizeof(uint32_t));
-  memcpy(string_buf + sizeof(uint32_t), src, len);
-  string_buf[sizeof(uint32_t) + len] = 0;
-  // Tape entry: offset into string buffer
-  // The caller must set the offset relative to doc.string_buf base
-  append(0, internal::tape_type::BIGINT); // placeholder offset, caller patches
-  string_buf += sizeof(uint32_t) + len + 1;
 }
 
 } // namespace stage2
@@ -87349,6 +87570,13 @@ namespace simdjson {
 namespace fallback {
 namespace {
 namespace stage2 {
+
+// Where a builder goes on after a number close to the end of an unpadded document.
+struct number_near_end_result {
+  uint64_t *next_tape_loc;
+  uint8_t *current_string_buf_loc;
+  error_code error;
+};
 
 template <bool UNPADDED>
 struct tape_builder_impl {
@@ -87400,6 +87628,9 @@ struct tape_builder_impl {
 
   simdjson_warn_unused simdjson_inline error_code visit_root_string(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_number(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused simdjson_inline error_code copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept;
+  simdjson_warn_unused simdjson_inline error_code visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept;
+  simdjson_warn_unused static number_near_end_result parse_number_near_end(json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_true_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_false_atom(json_iterator &iter, const uint8_t *value) noexcept;
   simdjson_warn_unused simdjson_inline error_code visit_root_null_atom(json_iterator &iter, const uint8_t *value) noexcept;
@@ -87432,48 +87663,42 @@ private:
   simdjson_inline void on_end_string(uint8_t *dst) noexcept;
 }; // struct tape_builder_impl
 
-// Thin, non-templated entry so each architecture's stage2() keeps calling
-// tape_builder::parse_document<STREAMING> unchanged. It chooses the bounds-safe
-// (unpadded) or the regular (padded) tape_builder_impl ONCE per document, so the
-// choice is a compile-time constant inside the walk: the padded path carries no
-// extra branch or load (see tape_builder_impl::visit_string).
+// The entry points of stage 2.
 struct tape_builder {
-  template<bool STREAMING>
+  // Chooses the bounds-safe (unpadded) or the regular (padded) tape_builder_impl
+  // ONCE per document, so the choice is a compile-time constant inside the walk:
+  // the padded path carries no extra branch or load (see
+  // tape_builder_impl::visit_string).
   simdjson_warn_unused static simdjson_inline error_code parse_document(
       dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
+    if (dom_parser._unpadded) {
+      return build_tape</*STREAMING=*/false, /*UNPADDED=*/true, /*BOUNDED=*/false>(dom_parser, doc);
+    }
+    return build_tape</*STREAMING=*/false, /*UNPADDED=*/false, /*BOUNDED=*/false>(dom_parser, doc);
+  }
+
+  // Parses the next document of a dom::document_stream, which picks one of the two functions per batch
+  // (see internal::dom_parser_implementation::stage2_next_function). BOUNDED is for a batch in which
+  // stage 2 must stop at its structural indexes (see internal::dom_parser_implementation::_bounded_batch).
+  // The documents of a stream always have padding.
+  template<bool BOUNDED>
+  static constexpr internal::dom_parser_implementation::stage2_next_function_t next_document() noexcept {
+    return build_tape</*STREAMING=*/true, /*UNPADDED=*/false, BOUNDED>;
+  }
+
+private:
+  // Each walk is a function of its own, so that the compiler allocates the registers of each one
+  // independently. It takes the base class, so that a stream can call it without another function between.
+  template<bool STREAMING, bool UNPADDED, bool BOUNDED>
+  simdjson_warn_unused static simdjson_never_inline error_code build_tape(
+      internal::dom_parser_implementation &parser, dom::document &doc) noexcept {
+    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(parser);
     dom_parser.doc = &doc;
+    dom_parser.string_buf = doc.string_buf.get();
+    dom_parser.tape = doc.tape.get();
     json_iterator iter(dom_parser, STREAMING ? dom_parser.next_structural_index : 0);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<STREAMING, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<STREAMING, false>(builder);
-    }
-  }
-
-  // The stage 2 entry points of dom::document_stream, which picks one per batch
-  // (see internal::dom_parser_implementation::stage2_next_function). Out of
-  // line, so that stage2_next() can share the code.
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_document(
-      internal::dom_parser_implementation &dom_parser, dom::document &doc) noexcept {
-    return parse_document<true>(static_cast<dom_parser_implementation &>(dom_parser), doc);
-  }
-
-  // A document of a stream batch that stage 2 must bound to its structural
-  // indexes (see internal::dom_parser_implementation::_bounded_batch).
-  simdjson_warn_unused static simdjson_never_inline error_code parse_next_bounded_document(
-      internal::dom_parser_implementation &_dom_parser, dom::document &doc) noexcept {
-    dom_parser_implementation &dom_parser = static_cast<dom_parser_implementation &>(_dom_parser);
-    dom_parser.doc = &doc;
-    json_iterator iter(dom_parser, dom_parser.next_structural_index);
-    if (dom_parser._unpadded) {
-      tape_builder_impl<true> builder(doc);
-      return iter.walk_document<true, true, true>(builder);
-    } else {
-      tape_builder_impl<false> builder(doc);
-      return iter.walk_document<true, false, true>(builder);
-    }
+    tape_builder_impl<UNPADDED> builder(doc);
+    return iter.walk_document<STREAMING, UNPADDED, BOUNDED>(builder);
   }
 };
 
@@ -87522,7 +87747,7 @@ template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_document_end(json_iterator &iter) noexcept {
   constexpr uint32_t start_tape_index = 0;
   tape.append(start_tape_index, internal::tape_type::ROOT);
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter), internal::tape_type::ROOT);
   return SUCCESS;
 }
 template <bool UNPADDED>
@@ -87568,40 +87793,30 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number(json_iterator &iter, const uint8_t *value) noexcept {
   iter.log_value("number");
-  const uint8_t *num = value;
-  std::unique_ptr<uint8_t[]> copy{}; // keeps a padded copy of the tail alive when used
   SIMDJSON_IF_CONSTEXPR (UNPADDED) {
-    // numberparsing reads ahead in 8-byte blocks for floats
-    // (is_made_of_eight_digits_fast reads up to 7 bytes past the digits), so a
-    // number whose digits reach the final bytes of an unpadded buffer would read
-    // past it. *(next_structural) is the offset of the token following this
-    // number, hence an upper bound on where the digits end; when that is within
-    // SIMDJSON_PADDING of the end we parse from a space-padded copy of the tail
-    // (mirroring visit_root_number). This fires only for numbers near the end.
+    // numberparsing reads ahead in 8-byte blocks for floats (is_made_of_eight_digits_fast reads
+    // up to 7 bytes past the digits), so a number whose digits reach the final bytes of an unpadded
+    // buffer would read past it. *(next_structural) is the offset of the token following this
+    // number, hence an upper bound on where the digits end.
     if (simdjson_unlikely(*(iter.next_structural) + SIMDJSON_PADDING > iter.dom_parser.len)) {
-      const size_t rl = iter.remaining_len(); // bytes from `value` to the end of the document
-      copy.reset(new (std::nothrow) uint8_t[rl + SIMDJSON_PADDING]);
-      if (copy.get() == nullptr) { return MEMALLOC; }
-      std::memcpy(copy.get(), value, rl);
-      std::memset(copy.get() + rl, ' ', SIMDJSON_PADDING);
-      num = copy.get();
+      return visit_number_near_end(iter, value);
     }
   }
-  error_code err = numberparsing::parse_number(num, tape);
+  error_code err = numberparsing::parse_number(value, tape);
   if (simdjson_unlikely(err == BIGINT_ERROR &&
       iter.dom_parser._number_as_string)) {
     // Write big integer to string buffer using the same format as strings.
     // Scan digits the same way parse_number does (skip optional '-', then digits).
-    const uint8_t *p = num;
+    const uint8_t *p = value;
     if (*p == '-') p++;
     while (numberparsing::is_digit(*p)) p++;
     // The digit run must be terminated by a structural or whitespace character; otherwise the
     // token is malformed (e.g. "123456789123456789123x").
     if (jsoncharutils::is_not_structural_or_whitespace(*p)) { return NUMBER_ERROR; }
-    size_t len = size_t(p - num);
-    tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::BIGINT);
+    size_t len = size_t(p - value);
+    tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::BIGINT);
     uint8_t *dst = current_string_buf_loc + sizeof(uint32_t);
-    memcpy(dst, num, len);
+    memcpy(dst, value, len);
     dst += len;
     on_end_string(dst);
     return SUCCESS;
@@ -87609,30 +87824,77 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
   return err;
 }
 
+// Parses a number from a space-padded copy of its first len bytes. Only long numbers need an allocation.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::copy_and_parse_number(json_iterator &iter, const uint8_t *value, size_t len) noexcept {
+  constexpr size_t max_short_len = 64;
+  simdjson_indeterminate uint8_t short_copy[max_short_len + SIMDJSON_PADDING];
+  std::unique_ptr<uint8_t[]> long_copy{};
+  uint8_t *copy = short_copy;
+  if (len > max_short_len) {
+    long_copy.reset(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
+    if (long_copy.get() == nullptr) {
+      return MEMALLOC;
+    }
+    copy = long_copy.get();
+  }
+
+  std::memcpy(copy, value, len);
+  std::memset(copy + len, ' ', SIMDJSON_PADDING);
+  return visit_number(iter, copy);
+}
+
+// Parses a number close to the end of an unpadded document. Out of line, because only the last numbers of
+// a document need it. The positions are passed by value and returned, so that the caller can keep them in
+// registers.
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_never_inline number_near_end_result tape_builder_impl<UNPADDED>::parse_number_near_end(
+    json_iterator iter, const uint8_t *value, uint64_t *next_tape_loc, uint8_t *current_string_buf_loc) noexcept {
+  tape_builder_impl builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  builder.current_string_buf_loc = current_string_buf_loc;
+  const size_t len = size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1));
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  return {builder.tape.next_tape_loc, builder.current_string_buf_loc, error};
+}
+
+template <bool UNPADDED>
+simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_number_near_end(json_iterator &iter, const uint8_t *value) noexcept {
+  const number_near_end_result result = tape_builder_impl<false>::parse_number_near_end(iter, value, tape.next_tape_loc, current_string_buf_loc);
+  tape.next_tape_loc = result.next_tape_loc;
+  current_string_buf_loc = result.current_string_buf_loc;
+  return result.error;
+}
+
+// Parses a number that is the whole document from a space-padded copy. A new padded builder is enough,
+// because the string buffer is still empty and nothing needs its position afterwards. The iterator is
+// passed by value and the tape position returned, so that the caller can keep them in registers. A copy
+// of the iterator is enough, because visit_number() does not advance it.
+// Not a simdjson_result: GCC 14 and older give its get() the target of the first kernel that uses this
+// type, although it contains no SIMD, and then cannot inline it into a kernel with fewer instruction sets.
+simdjson_warn_unused simdjson_never_inline std::pair<uint64_t *, error_code> copy_and_parse_root_number(
+    json_iterator iter, const uint8_t *value, size_t len, uint64_t *next_tape_loc) noexcept {
+  tape_builder_impl<false> builder(*iter.dom_parser.doc);
+  builder.tape.next_tape_loc = next_tape_loc;
+  const error_code error = builder.copy_and_parse_number(iter, value, len);
+  if (error) {
+    return {nullptr, error};
+  }
+  return {builder.tape.next_tape_loc, SUCCESS};
+}
+
 template <bool UNPADDED>
 simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::visit_root_number(json_iterator &iter, const uint8_t *value) noexcept {
-  //
-  // We need to make a copy to make sure that the string is space terminated.
-  // This is not about padding the input, which should already padded up
-  // to len + SIMDJSON_PADDING. However, we have no control at this stage
-  // on how the padding was done. What if the input string was padded with nulls?
-  // It is quite common for an input string to have an extra null character (C string).
-  // We do not want to allow 9\0 (where \0 is the null character) inside a JSON
-  // document, but the string "9\0" by itself is fine. So we make a copy and
-  // pad the input with spaces when we know that there is just one input element.
-  // This copy is relatively expensive, but it will almost never be called in
-  // practice unless you are in the strange scenario where you have many JSON
-  // documents made of single atoms.
-  //
-  // In a stream, the input goes on with other documents: copy up to the next
-  // structural only, not to the end of the batch.
+  // The number parser needs a character that ends the number. The input may have none: its padding
+  // can hold anything, such as the null character of a C string, or be absent. In a stream, the
+  // input goes on with other documents: copy up to the next structural only, not to the end of the
+  // batch.
   const size_t len = (std::min)(iter.remaining_len(), size_t(*iter.next_structural) - size_t(*(iter.next_structural - 1)));
-  std::unique_ptr<uint8_t[]>copy(new (std::nothrow) uint8_t[len + SIMDJSON_PADDING]);
-  if (copy.get() == nullptr) { return MEMALLOC; }
-  std::memcpy(copy.get(), value, len);
-  std::memset(copy.get() + len, ' ', SIMDJSON_PADDING);
-  error_code error = visit_number(iter, copy.get());
-  return error;
+  const std::pair<uint64_t *, error_code> result = copy_and_parse_root_number(iter, value, len, tape.next_tape_loc);
+  if (!result.second) {
+    tape.next_tape_loc = result.first;
+  }
+  return result.second;
 }
 
 template <bool UNPADDED>
@@ -87740,7 +88002,7 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::vis
 
 template <bool UNPADDED>
 simdjson_inline uint32_t tape_builder_impl<UNPADDED>::next_tape_index(json_iterator &iter) const noexcept {
-  return uint32_t(tape.next_tape_loc - iter.dom_parser.doc->tape.get());
+  return uint32_t(tape.next_tape_loc - iter.dom_parser.tape);
 }
 
 template <bool UNPADDED>
@@ -87768,14 +88030,14 @@ simdjson_warn_unused simdjson_inline error_code tape_builder_impl<UNPADDED>::end
   // the convention being that a cnt of 0xffffff or more is undetermined in value (>=  0xffffff).
   const uint32_t count = iter.dom_parser.open_containers[iter.depth].count;
   const uint32_t cntsat = count > 0xFFFFFF ? 0xFFFFFF : count;
-  tape_writer::write(iter.dom_parser.doc->tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
+  tape_writer::write(iter.dom_parser.tape[start_tape_index], next_tape_index(iter) | (uint64_t(cntsat) << 32), start);
   return SUCCESS;
 }
 
 template <bool UNPADDED>
 simdjson_inline uint8_t *tape_builder_impl<UNPADDED>::on_start_string(json_iterator &iter) noexcept {
   // we advance the point, accounting for the fact that we have a NULL termination
-  tape.append(current_string_buf_loc - iter.dom_parser.doc->string_buf.get(), internal::tape_type::STRING);
+  tape.append(current_string_buf_loc - iter.dom_parser.string_buf, internal::tape_type::STRING);
   return current_string_buf_loc + sizeof(uint32_t);
 }
 
@@ -88435,15 +88697,15 @@ namespace simdjson {
 namespace fallback {
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<false>(*this, _doc);
+  return stage2::tape_builder::parse_document(*this, _doc);
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_next_document(*this, _doc);
+  return stage2::tape_builder::next_document</*BOUNDED=*/false>()(*this, _doc);
 }
 
 internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
-  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
+  return bounded ? stage2::tape_builder::next_document</*BOUNDED=*/true>() : stage2::tape_builder::next_document</*BOUNDED=*/false>();
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
