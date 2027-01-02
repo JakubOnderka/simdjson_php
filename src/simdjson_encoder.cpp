@@ -1069,26 +1069,33 @@ again:
 		case IS_STRING:
 			return simdjson_escape_string(buf, Z_STR_P(val), encoder);
 
-		case IS_OBJECT:
-			if (Z_OBJCE_P(val) == simdjson_base64_encode_ce) {
+		case IS_OBJECT: {
+			zend_class_entry *ce = Z_OBJCE_P(val);
+			if (ce == simdjson_base64_encode_ce) {
                 simdjson_encode_base64_object(buf, val);
                 return SUCCESS;
             }
 #if PHP_VERSION_ID >= 80300
-	        if (Z_OBJCE_P(val) == spl_ce_SplFixedArray) {
+	        if (ce == spl_ce_SplFixedArray) {
 	            return simdjson_encode_spl_fixedarray(buf, val, encoder);
 	        }
 #endif
-			if (instanceof_function_slow(Z_OBJCE_P(val), php_json_serializable_ce)) {
+			/* instanceof_function_slow() is an out-of-line Zend call; for an
+			 * interface target it only scans the instance's own interfaces array
+			 * (inherited interfaces are copied there at class linking), so a
+			 * class with no interfaces can never match JsonSerializable. */
+			if (ce->num_interfaces != 0
+				&& instanceof_function_slow(ce, php_json_serializable_ce)) {
 				return simdjson_encode_serializable_object(buf, val, encoder);
 			}
 #if PHP_VERSION_ID >= 80100
-			if (Z_OBJCE_P(val)->ce_flags & ZEND_ACC_ENUM) {
+			if (ce->ce_flags & ZEND_ACC_ENUM) {
 				return simdjson_encode_serializable_enum(buf, val, encoder);
 			}
 #endif
 			/* fallthrough -- Non-serializable object */
 			ZEND_FALLTHROUGH;
+		}
 		case IS_ARRAY: {
 			/* Avoid modifications (and potential freeing) of the array through a reference when a
 			 * jsonSerialize() method is invoked. */
