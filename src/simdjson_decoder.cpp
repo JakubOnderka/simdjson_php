@@ -1293,7 +1293,11 @@ simdjson_decode_iterator_create(const zend_string *json, bool associative, size_
     state->parser = php_simdjson_create_parser();
     state->json = NULL;
     state->associative = associative;
-    state->depth = depth;
+    // Same safe reduction the one-shot parse applies (see simdjson_clamp_depth): stage 2
+    // stacks are proportional to the requested depth and no document of a len-byte input
+    // can nest deeper than len, so an excessive request is lowered here; storing the
+    // lowered value keeps grow() and the PHP-side check on the same effective limit.
+    state->depth = simdjson_clamp_depth(state->parser->ondemand_parser.max_depth(), depth, ZSTR_LEN(json));
     state->index = -1;
     state->finished = false;
 
