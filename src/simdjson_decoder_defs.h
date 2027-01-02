@@ -27,15 +27,6 @@
 // on an empty slot.
 #define SIMDJSON_DEDUP_CACHE_SIZE (SIMDJSON_DEDUP_STRING_COUNT * 2)
 
-#if PHP_VERSION_ID >= 80600
-// Since PHP 8.6, HT_SIZE_* macros was converted to functions, so we have to compute array size
-#define SIMDJSON_DEDUP_DATA_SIZE(nTableSize) \
-    ((size_t)nTableSize) * sizeof(Bucket) + ((size_t)(-((uint32_t)(-(nTableSize + nTableSize))))) * sizeof(uint32_t)
-#else
-#define SIMDJSON_DEDUP_DATA_SIZE(nTableSize) \
-    HT_SIZE_EX(nTableSize, HT_SIZE_TO_MASK(nTableSize))
-#endif
-
 bool simdjson_realloc_needed(const zend_string *str);
 bool simdjson_simple_decode(const char *json, size_t len, zval *return_value, bool associative);
 
