@@ -27,11 +27,13 @@ try {
     echo get_class($e), ': ', $e->getMessage(), "\n";
 }
 
-// The depth limit is still enforced on an oversized document after the batch has grown.
+// The depth limit is still enforced on an oversized document after the batch has grown. The batch
+// must actually overflow ($deep plus the leading documents exceed it), or growth never runs and
+// the case would pass even if growing reset the requested depth.
 echo "== depth still enforced after grow ==\n";
 $deep = '{"id":5,"d":' . str_repeat('[', 30) . '1' . str_repeat(']', 30) . '}';
 try {
-    foreach (simdjson_decode_many($small . "\n" . $deep, true, 10, 4096) as $v) {
+    foreach (simdjson_decode_many($small . "\n" . $deep, true, 10, 32) as $v) {
         echo 'id=' . $v['id'] . "\n";
     }
 } catch (\RuntimeException $e) {
