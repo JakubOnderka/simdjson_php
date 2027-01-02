@@ -861,16 +861,19 @@ static void simdjson_utf8_len(zend_string* string, zval* return_value) {
         RETURN_LONG(simdutf::count_utf8(ZSTR_VAL(string), ZSTR_LEN(string)));
     }
 
-    // Check if string is valid UTF-8 and count characters at the same time
-    auto result = simdutf::validate_utf8_with_errors(ZSTR_VAL(string), ZSTR_LEN(string));
-    if (result.is_err()) {
+    // Validate and count in one pass; utf32_length() is the character count.
+    // validate_utf8_with_errors is not usable here: its count field reports
+    // validated bytes (input code units), not characters.
+    auto result = simdutf::validate_utf8_with_counts(ZSTR_VAL(string),
+                                                     ZSTR_LEN(string));
+    if (result.error != simdutf::error_code::SUCCESS) {
         RETURN_BOOL(false);
     }
 
     // String is UTF-8 valid, so we can also set proper flag
     GC_ADD_FLAGS(string, IS_STR_VALID_UTF8);
 
-    RETURN_LONG(result.count);
+    RETURN_LONG(result.utf32_length());
 }
 
 PHP_FUNCTION(simdjson_utf8_len) {
