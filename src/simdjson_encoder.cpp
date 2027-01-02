@@ -147,7 +147,7 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
 	output = simdjson_smart_str_alloc(buf, len + 2);
     *output++ = '"';
 
-    unsigned batch_misses = 0;
+    unsigned batch_wait = 0, batch_stride = 0;
 
     // Iterate input string in chunks
 	while (s < start + vlen) {
@@ -155,7 +155,7 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
         // Check four chunks together: copy them ahead unconditionally and combine
         // their escape bits into a single vector-to-GPR extraction and branch, which
         // amortizes the extraction latency that dominates the clean loop.
-        if (batch_misses == 0 && EXPECTED(s + sizeof(chunk) * 4 <= start + vlen)) {
+        if (batch_wait == 0 && EXPECTED(s + sizeof(chunk) * 4 <= start + vlen)) {
             SIDMJSON_ZSTR_ALLOC(sizeof(chunk) * 8);
             T c0, c1, c2, c3;
             c0.load((const uint8_t *) s);
@@ -169,6 +169,7 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
             if (EXPECTED(!T::any_escaping(c0, c1, c2, c3))) {
                 output += sizeof(chunk) * 4;
                 s += sizeof(chunk) * 4;
+                batch_stride = 0;
                 continue;
             }
             // Batch contains escapes: locate the first offending chunk (rare path,
@@ -191,10 +192,13 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
             // Escalate the cooldown so strings with dense or batch-aligned escapes
             // retry batching at exponentially larger strides instead of paying the
             // failed-attempt cost at a fixed rate
-            batch_misses = batch_misses < 8192 ? (batch_misses ? batch_misses * 2 : 2048) : 512;
+            if (batch_stride < 16384) {
+                batch_stride = batch_stride ? batch_stride * 2 : 2048;
+            }
+            batch_wait = batch_stride;
             goto process_chunk;
-        } else if (batch_misses > 0) {
-            batch_misses--;
+        } else if (batch_wait > 0) {
+            batch_wait--;
         }
 
 		// Load chars to vector
