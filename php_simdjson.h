@@ -158,7 +158,6 @@ typedef uint8_t simdjson_php_error_code;
  */
 PHP_SIMDJSON_API struct simdjson_php_parser *php_simdjson_get_default_singleton_parser(void);
 
-/* FIXME add php_simdjson_get_default_singleton_parser api */
 /* FIXME add php_simdjson_decode_with_default_singleton_parser(return_value, json, len, bool associative) */
 
 /**
