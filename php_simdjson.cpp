@@ -1544,6 +1544,15 @@ static void simdjson_decode_iterator_iter_rewind(zend_object_iterator *iterator)
     simdjson_decode_iterator_rewind_impl(intern);
 }
 
+// The data reference must be reported: a userland wrapper (an IteratorIterator, or a
+// suspended generator's foreach slot) holds this iterator and can take part in a
+// collectable cycle through a decoded document that points back at the wrapper.
+static HashTable *simdjson_decode_iterator_iter_get_gc(zend_object_iterator *iterator, zval **table, int *n) {
+    *table = &iterator->data;
+    *n = 1;
+    return NULL;
+}
+
 static const zend_object_iterator_funcs simdjson_decode_iterator_iterator_funcs = {
     simdjson_decode_iterator_iter_dtor,
     simdjson_decode_iterator_iter_valid,
@@ -1552,7 +1561,7 @@ static const zend_object_iterator_funcs simdjson_decode_iterator_iterator_funcs 
     simdjson_decode_iterator_iter_move_forward,
     simdjson_decode_iterator_iter_rewind,
     NULL, // invalidate_current
-    NULL, // get_gc: only the VM foreach slot references this iterator, it cannot be in a userland cycle
+    simdjson_decode_iterator_iter_get_gc,
 };
 
 static zend_object_iterator *simdjson_decode_iterator_get_iterator(zend_class_entry *ce, zval *object, int by_ref) {
