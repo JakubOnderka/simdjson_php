@@ -27,8 +27,10 @@
 struct simdjson_vector8 {
 #ifdef __SSE2__
     __m128i chunk;
+    typedef __m128i bits_t;
 #elif defined(__aarch64__) || defined(_M_ARM64)
     uint8x16_t chunk;
+    typedef uint8x16_t bits_t;
 #endif
 
     inline void load(const uint8_t *s) {
@@ -47,14 +49,27 @@ struct simdjson_vector8 {
 #endif
     }
 
-    inline uint64_t needs_escaping() {
+    // Escape flags per byte before bitmask extraction
+    inline bits_t escape_bits() const {
         auto has_control = simdjson_vector8_has_le(chunk, simdjson_vector8_broadcast(0x1F));
         auto has_quote = simdjson_vector8_eq(chunk, simdjson_vector8_broadcast((unsigned char) '"'));
         auto has_backslash = simdjson_vector8_eq(chunk, simdjson_vector8_broadcast((unsigned char) '\\'));
+        return simdjson_vector8_or(simdjson_vector8_or(has_control, has_quote), has_backslash);
+    }
 
-        auto output = simdjson_vector8_or(has_control, has_quote);
-        output = simdjson_vector8_or(output, has_backslash);
-        return simdjson_vector8_to_bitmask(output);
+    // True if any byte in the four chunks needs escaping; combines their escape
+    // bits and extracts a bitmask once. Only scalars cross this boundary, so it
+    // is usable from the shared template where vectors of the backend type may
+    // not be passed or returned.
+    static inline bool any_escaping(const simdjson_vector8 &a, const simdjson_vector8 &b,
+                                    const simdjson_vector8 &c, const simdjson_vector8 &d) {
+        auto bits = simdjson_vector8_or(simdjson_vector8_or(a.escape_bits(), b.escape_bits()),
+                                        simdjson_vector8_or(c.escape_bits(), d.escape_bits()));
+        return simdjson_vector8_to_bitmask(bits) != 0;
+    }
+
+    inline uint64_t needs_escaping() {
+        return simdjson_vector8_to_bitmask(escape_bits());
     }
 
     inline uint64_t escape_index(uint64_t mask) {
