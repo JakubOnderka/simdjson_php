@@ -160,22 +160,55 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
             output += sizeof(chunk);
             s += sizeof(chunk);
 		} else {
-            // Allocate enough space for escaped chunk + space for rest of unescaped string
-            SIDMJSON_ZSTR_ALLOC((sizeof(chunk) * SIMDJSON_ENCODER_ESCAPE_LENGTH) + (start + len - s));
+            // Allocate enough space for escaped chunk + rest of unescaped string, plus one
+            // chunk of slack so the loop below may over-copy instead of size-dispatching
+            SIDMJSON_ZSTR_ALLOC((sizeof(chunk) * (SIMDJSON_ENCODER_ESCAPE_LENGTH + 1)) + (start + len - s));
 
-            // Copy first bytes that do not need escaping in chunk without checking
-            auto j = chunk.escape_index(needs_escaping);
-            memcpy(output, s, j);
+            // Store the whole chunk from the register we already hold: bytes before the
+            // first escape are final, the rest is overwritten by the loop below. Avoids a
+            // variable-size memcpy dispatch per dirty chunk; capacity was just ensured.
+            chunk.store((uint8_t *) output);
+            size_t j = chunk.escape_index(needs_escaping);
             output += j;
             s += j;
 
-            // Process rest of chunk char by char and escape required char
-            for (; j < sizeof(chunk); j++) {
-                char c = *s++;
-                if (EXPECTED(simdjson_need_escaping[(uint8_t)c] == 0)) {
-                    *output++ = c;
-                } else {
-                    output += simdjson_append_escape(output, c);
+            // Sparse chunk: walk escape positions from the mask and copy clean runs
+            // whole (8-byte word for short runs, vector for long); dense chunk: plain
+            // per-byte table loop, whose lower per-byte cost beats the mask walk
+            if (EXPECTED(chunk.escape_count(needs_escaping) < 4)) {
+                for (;;) {
+                    output += simdjson_append_escape(output, *s++);
+                    j++;
+                    size_t jn = chunk.escape_index_after(needs_escaping, j);
+                    size_t run = jn - j;
+                    if (run > 0) {
+                        size_t wide = run > 8 ? sizeof(chunk) : 8;
+                        if (EXPECTED((size_t)(start + len - s) >= wide)) {
+                            if (run > 8) {
+                                chunk.load((const uint8_t *) s);
+                                chunk.store((uint8_t *) output);
+                            } else {
+                                uint64_t word;
+                                memcpy(&word, s, sizeof(word));
+                                memcpy(output, &word, sizeof(word));
+                            }
+                        } else {
+                            memcpy(output, s, run);
+                        }
+                        output += run;
+                        s += run;
+                    }
+                    if (jn == sizeof(chunk)) break;
+                    j = jn;
+                }
+            } else {
+                for (; j < sizeof(chunk); j++) {
+                    char c = *s++;
+                    if (EXPECTED(simdjson_need_escaping[(uint8_t)c] == 0)) {
+                        *output++ = c;
+                    } else {
+                        output += simdjson_append_escape(output, c);
+                    }
                 }
             }
         }

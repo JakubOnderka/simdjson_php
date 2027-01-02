@@ -37,6 +37,17 @@ struct simdjson_avx2 {
     SIMDJSON_TARGET_AVX2 inline uint64_t escape_index(uint64_t mask) {
         return __builtin_ctzll(mask);
     }
+
+    SIMDJSON_TARGET_AVX2 inline uint64_t escape_count(uint64_t mask) {
+        return __builtin_popcountll(mask & 0xFFFFFFFFULL);
+    }
+
+    SIMDJSON_TARGET_AVX2 inline uint64_t escape_index_after(uint64_t mask, uint64_t from) {
+        // movemask yields a sign-extended int; mask off bits above the chunk
+        if (from >= 32) return 32;
+        mask = (mask >> from) & 0xFFFFFFFFULL;
+        return mask ? from + __builtin_ctzll(mask) : 32;
+    }
 };
 
 #endif //SIMDJSON_VECTOR8_TARGET_AVX2_H

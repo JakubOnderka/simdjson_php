@@ -64,6 +64,29 @@ struct simdjson_vector8 {
         return __builtin_ctzll(mask) / 4;
 #endif
     }
+
+    // Number of bytes in the chunk that need escaping
+    inline uint64_t escape_count(uint64_t mask) {
+#ifdef __SSE2__
+        return __builtin_popcountll(mask & 0xFFFF);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        return __builtin_popcountll(mask) / 4;
+#endif
+    }
+
+    // Byte index of the first escape at or after `from` (16 if none)
+    inline uint64_t escape_index_after(uint64_t mask, uint64_t from) {
+#ifdef __SSE2__
+        // movemask yields a sign-extended int; mask off bits above the chunk
+        if (from >= 16) return 16;
+        mask = (mask >> from) & 0xFFFF;
+        return mask ? from + __builtin_ctzll(mask) : 16;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (from >= 16) return 16;
+        mask >>= from * 4;
+        return mask ? from + __builtin_ctzll(mask) / 4 : 16;
+#endif
+    }
 };
 
 #endif //SIMDJSON_VECTOR8_H
