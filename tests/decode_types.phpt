@@ -1,9 +1,5 @@
 --TEST--
 simdjson_decode test all types
---SKIPIF--
-<?php
-if (PHP_VERSION_ID < 70100) echo "skip php 7.1+ required for empty string property name\n";
-?>
 --FILE--
 <?php
 // Test all supported decoded types on 64-bit PHP builds.
