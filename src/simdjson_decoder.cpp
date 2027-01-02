@@ -468,8 +468,24 @@ static zend_always_inline void simdjson_hash_str_add_or_update_dynamic(HashTable
     }
 
     zend_string *key = simdjson_dedup_key(parser, str, len, h);
-    zend_hash_update(ht, key, pData);
-    zend_string_release_ex(key, 0);
+    // Link the entry like simdjson_hash_str_add_or_update: the bucket was already searched, so
+    // zend_hash_update() would search it again and add-ref and release the key again. The only
+    // difference is the table is not pre-sized, so make room (this also real-initializes an
+    // object properties table that zend_std_get_properties left uninitialized) before linking.
+    if (UNEXPECTED(ht->nNumUsed >= ht->nTableSize) || UNEXPECTED(HT_FLAGS(ht) & HASH_FLAG_UNINITIALIZED)) {
+        zend_hash_extend(ht, ht->nTableSize > 0 ? ht->nTableSize * 2 : 8, false);
+    }
+    ZEND_ASSERT(!(HT_FLAGS(ht) & HASH_FLAG_PACKED)); // string keys require a mixed table
+    uint32_t idx = ht->nNumUsed++;
+    ht->nNumOfElements++;
+    p = ht->arData + idx;
+    p->key = key; // the bucket takes over the caller's reference, so no add-ref
+    p->h = h;
+    HT_FLAGS(ht) &= ~HASH_FLAG_STATIC_KEYS;
+    ZVAL_COPY_VALUE(&p->val, pData);
+    uint32_t nIndex = h | ht->nTableMask;
+    Z_NEXT(p->val) = HT_HASH(ht, nIndex);
+    HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(idx);
 }
 #endif // PHP_VERSION_ID >= 80200
 
