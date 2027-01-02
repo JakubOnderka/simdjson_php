@@ -1,7 +1,5 @@
 --TEST--
 simdjson_key_value with int test
---SKIPIF--
-<?php if (PHP_VERSION_ID < 70100) echo "skip requires php 7.1+ for empty string as object key\n";
 --FILE--
 <?php
 require_once __DIR__ . '/dump.inc';
