@@ -318,10 +318,12 @@ final class SimdJsonDecodeIterator implements Iterator {
  * @param bool $associative When true, JSON objects will be returned as associative arrays.
  *                          When false, JSON objects will be returned as objects.
  * @param int $depth the maximum nesting depth of the structure being decoded.
- * @param int $batch_size Must be larger than the largest individual document in $json.
- *                        Defaults to 0, which uses simdjson's own default batch size (1,000,000
- *                        bytes). If $json contains an individual document larger than that,
- *                        pass an explicit $batch_size large enough to hold it.
+ * @param int $batch_size The number of bytes to read at a time while decoding. Defaults to 0, which
+ *                        uses a built-in default of 1,000,000 bytes. You almost never need to set
+ *                        this: a document larger than the current batch is handled automatically, so
+ *                        $batch_size does not have to be big enough to fit the largest document.
+ *                        Choosing a larger value does not necessarily make decoding faster and uses
+ *                        more memory, so the default is recommended.
  * @return SimdJsonDecodeIterator
  * @throws SimdJsonDecoderException for invalid JSON
  *                           (or a document over 4GB long, or out of range integer/float)

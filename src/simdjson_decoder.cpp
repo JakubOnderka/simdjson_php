@@ -1210,6 +1210,17 @@ struct simdjson_decode_iterator_state {
     zend_string *json;
     simdjson::ondemand::document_stream stream;
     simdjson::ondemand::document_stream::iterator it;
+    // Stable base pointer and total length of the full input (ZSTR_VAL(json) when reused,
+    // otherwise buffer.data()). The stream always reads a suffix of this buffer; when a
+    // document does not fit the current batch the batch grows and iteration resumes at an
+    // offset into this same input, so the buffer must stay alive for the whole iterator.
+    const char *input_data;
+    size_t input_len;
+    // Absolute offset into input_data where the current stream's view begins (0 initially,
+    // advanced when a batch overflows and iteration resumes).
+    size_t view_offset;
+    // Current batch size; doubled on demand when a document exceeds it.
+    size_t batch_size;
     bool associative;
     size_t depth;
     zend_long index;
@@ -1256,12 +1267,17 @@ simdjson_decode_iterator_create(const zend_string *json, bool associative, size_
             return NULL;
         }
         view = state->buffer;
+        state->input_data = state->buffer.data();
     } else {
         zend_string *json_mut = const_cast<zend_string *>(json);
         GC_ADDREF(json_mut);
         state->json = json_mut;
         view = simdjson::padded_string_view(ZSTR_VAL(json), ZSTR_LEN(json), ZSTR_LEN(json) + simdjson::SIMDJSON_PADDING);
+        state->input_data = ZSTR_VAL(json_mut);
     }
+    state->input_len = ZSTR_LEN(json);
+    state->view_offset = 0;
+    state->batch_size = batch_size;
 
     // simdjson enforces a nesting limit internally when descending: the on-demand development checks
     // (turned on for PHP debug builds by php_simdjson.h) count *every* container, including empty ones,
@@ -1320,40 +1336,104 @@ zend_long simdjson_decode_iterator_current_index(const simdjson_decode_iterator_
     return state ? state->index : -1;
 }
 
+// Grows the batch and resumes iteration when a document does not fit the current batch (simdjson
+// surfaces this as CAPACITY). Returns true when a new, larger stream is ready (its first document is
+// the one that overflowed), false when growth cannot make progress and the caller must report the
+// error. The batch that failed to load begins at size_in_bytes() - truncated_bytes() within the
+// current view; simdjson places batch boundaries only on document boundaries, so resuming the view
+// there re-parses nothing the caller has already received. The batch is doubled on each call (bounded
+// by the remaining input plus padding, which is always large enough to hold the whole tail), so this
+// terminates in O(log document_size) steps.
+static bool simdjson_decode_iterator_grow(simdjson_decode_iterator_state *state) {
+    size_t resume_in_view = state->stream.size_in_bytes() - state->stream.truncated_bytes();
+    size_t resume = state->view_offset + resume_in_view;
+    if (resume >= state->input_len) {
+        return false;
+    }
+    size_t remaining = state->input_len - resume;
+
+    size_t new_batch = state->batch_size * 2;
+    if (new_batch < state->batch_size) { // size_t overflow: fall back to the whole tail
+        new_batch = remaining + simdjson::SIMDJSON_PADDING;
+    }
+    size_t fit = remaining + simdjson::SIMDJSON_PADDING; // a batch this large always holds the tail
+    if (new_batch > fit) {
+        new_batch = fit;
+    }
+    if (new_batch <= state->batch_size) {
+        return false; // already sized to the whole tail and still overflowing: cannot grow further
+    }
+
+    size_t max_depth = state->depth < simdjson::SIMDJSON_MAX_DEPTH ? state->depth + 1 : state->depth;
+    if (UNEXPECTED(state->parser->ondemand_parser.allocate(new_batch, max_depth))) {
+        return false;
+    }
+    auto stream_result = state->parser->ondemand_parser.iterate_many(
+        simdjson::padded_string_view(state->input_data + resume, remaining, remaining + simdjson::SIMDJSON_PADDING),
+        new_batch);
+    if (UNEXPECTED(stream_result.error())) {
+        return false;
+    }
+    // Replacing the stream stops any (threaded) stage-1 worker via move-assignment before the old
+    // iterator is repositioned; the input buffer itself is never freed here, only re-windowed.
+    state->stream = std::move(stream_result.value_unsafe());
+    state->view_offset = resume;
+    state->batch_size = new_batch;
+    return true;
+}
+
 bool simdjson_decode_iterator_advance(simdjson_decode_iterator_state *state, zval *return_value, simdjson_php_error_code *error) {
     *error = simdjson::SUCCESS;
     if (!state || state->finished) {
         return false;
     }
 
-    if (state->index < 0) {
-        // First call: fetch the initial position. state->index only becomes >= 0 after a
-        // successful advance, and any failure on this first call sets state->finished (checked
-        // above), so this branch is only ever taken once.
-        state->it = state->stream.begin();
-    } else {
-        ++state->it;
-    }
+    // Position on the next document. On the first call (and after every batch growth) the iterator is
+    // (re)opened at the start of the current stream; otherwise it is advanced by one. A CAPACITY error
+    // means the next document is too large for the batch: grow the batch, resume from the first
+    // un-yielded document, and retry, so oversized documents are handled transparently instead of
+    // throwing. Any other error is surfaced to the caller unchanged.
+    bool position_at_begin = (state->index < 0);
+    for (;;) {
+        if (position_at_begin) {
+            // First call (or after a grow): fetch the initial position. state->index only becomes
+            // >= 0 after a successful advance, so this is taken once per stream.
+            state->it = state->stream.begin();
+        } else {
+            ++state->it;
+        }
 
-    if (state->it.at_end()) {
-        // simdjson stops cleanly after the last complete document and only reports leftover bytes
-        // (e.g. a truncated final document) through truncated_bytes(). Treat a non-empty remainder as
-        // invalid input so a broken trailing document raises an exception instead of silently ending
-        // iteration. Empty input and trailing whitespace leave truncated_bytes() at zero.
-        if (UNEXPECTED(state->stream.truncated_bytes() > 0)) {
+        auto it_error = state->it.error();
+        if (EXPECTED(it_error != simdjson::CAPACITY)) {
+            if (state->it.at_end()) {
+                // simdjson stops cleanly after the last complete document and only reports leftover
+                // bytes (e.g. a truncated final document) through truncated_bytes(). Treat a non-empty
+                // remainder as invalid input so a broken trailing document raises an exception instead
+                // of silently ending iteration. Empty input and trailing whitespace leave
+                // truncated_bytes() at zero.
+                if (UNEXPECTED(state->stream.truncated_bytes() > 0)) {
+                    state->finished = true;
+                    *error = simdjson::TAPE_ERROR;
+                    return false;
+                }
+                state->finished = true;
+                return false;
+            }
+            if (UNEXPECTED(it_error)) {
+                state->finished = true;
+                *error = (simdjson_php_error_code) it_error;
+                return false;
+            }
+            break; // positioned on a valid document
+        }
+
+        // CAPACITY: grow the batch and resume from the overflowing document.
+        if (UNEXPECTED(!simdjson_decode_iterator_grow(state))) {
             state->finished = true;
-            *error = simdjson::TAPE_ERROR;
+            *error = simdjson::CAPACITY;
             return false;
         }
-        state->finished = true;
-        return false;
-    }
-
-    auto it_error = state->it.error();
-    if (UNEXPECTED(it_error)) {
-        state->finished = true;
-        *error = (simdjson_php_error_code) it_error;
-        return false;
+        position_at_begin = true;
     }
 
     simdjson::ondemand::document_reference doc = (*state->it).value_unsafe();
