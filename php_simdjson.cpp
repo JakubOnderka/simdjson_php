@@ -1575,7 +1575,7 @@ static zend_object_iterator *simdjson_decode_iterator_get_iterator(zend_class_en
     return iterator;
 }
 
-PHP_FUNCTION(simdjson_decode_iterate) {
+PHP_FUNCTION(simdjson_decode_many) {
     zend_string *json = NULL;
     zend_bool associative = 0;
     zend_long depth = SIMDJSON_PARSE_DEFAULT_DEPTH;

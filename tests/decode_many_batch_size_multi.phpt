@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate with a batch_size smaller than the whole input (multiple internal batches)
+simdjson_decode_many with a batch_size smaller than the whole input (multiple internal batches)
 --FILE--
 <?php
 $documents = [];
@@ -9,7 +9,7 @@ for ($i = 0; $i < 50; $i++) {
 $json = implode("\n", $documents) . "\n";
 
 $decoded = [];
-foreach (simdjson_decode_iterate($json, true, 512, 64) as $index => $value) {
+foreach (simdjson_decode_many($json, true, 512, 64) as $index => $value) {
     $decoded[$index] = $value['n'];
 }
 

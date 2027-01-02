@@ -285,13 +285,13 @@ function simdjson_decode_from_stream($res, bool $associative = false, int $depth
 function simdjson_decode_from_input(bool $associative = false, int $depth = 512): mixed {}
 
 /**
- * Iterator over the JSON documents produced by simdjson_decode_iterate().
+ * Iterator over the JSON documents produced by simdjson_decode_many().
  *
  * Documents are decoded lazily: each document is only parsed from the underlying JSON string
  * when the iterator is advanced to it (using simdjson's on-demand iterate_many() API), so the
  * whole result does not need to be held in memory at once.
  *
- * @internal Instances are created by simdjson_decode_iterate(); this class should not be
+ * @internal Instances are created by simdjson_decode_many(); this class should not be
  *           constructed directly.
  */
 final class SimdJsonDecodeIterator implements Iterator {
@@ -329,7 +329,7 @@ final class SimdJsonDecodeIterator implements Iterator {
  *                           (or a document over 4GB long, or out of range integer/float)
  * @throws ValueError for invalid $depth or negative $batch_size
  */
-function simdjson_decode_iterate(string $json, bool $associative = false, int $depth = 512, int $batch_size = 0): SimdJsonDecodeIterator {}
+function simdjson_decode_many(string $json, bool $associative = false, int $depth = 512, int $batch_size = 0): SimdJsonDecodeIterator {}
 
 /**
  * Returns the value at the json pointer $key

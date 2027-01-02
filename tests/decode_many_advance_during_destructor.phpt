@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate stays coherent when a document destructor re-enters next()
+simdjson_decode_many stays coherent when a document destructor re-enters next()
 --DESCRIPTION--
 Releasing the previous document runs a userland __destruct handler whenever the decoded object owns
 one (here attached through the "holder" property). If that handler re-enters next() while the previous
@@ -25,7 +25,7 @@ class Holder
     }
 }
 
-$iterator = simdjson_decode_iterate('{"a":1}{"b":2}{"c":3}');
+$iterator = simdjson_decode_many('{"a":1}{"b":2}{"c":3}');
 $iterator->rewind();
 
 $value = $iterator->current();

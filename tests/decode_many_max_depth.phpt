@@ -1,9 +1,9 @@
 --TEST--
-simdjson_decode_iterate reject documents nested deeper than the depth limit
+simdjson_decode_many reject documents nested deeper than the depth limit
 --FILE--
 <?php
 try {
-    foreach (simdjson_decode_iterate('[[[[1]]]]', false, 2) as $value) {
+    foreach (simdjson_decode_many('[[[[1]]]]', false, 2) as $value) {
         var_dump($value);
     }
     echo "no exception thrown\n";

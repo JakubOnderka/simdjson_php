@@ -1,12 +1,12 @@
 --TEST--
-simdjson_decode_iterate with an empty string yields no documents
+simdjson_decode_many with an empty string yields no documents
 --FILE--
 <?php
-$it = simdjson_decode_iterate('');
+$it = simdjson_decode_many('');
 var_dump(iterator_to_array($it));
 var_dump($it->valid());
 
-$it2 = simdjson_decode_iterate("   \n\t  ");
+$it2 = simdjson_decode_many("   \n\t  ");
 var_dump(iterator_to_array($it2));
 
 ?>

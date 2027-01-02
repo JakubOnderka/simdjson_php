@@ -984,7 +984,7 @@ PHP_SIMDJSON_API simdjson_php_error_code php_simdjson_key_count(simdjson_php_par
 }
 
 /*
- * Support code for simdjson_decode_iterate() / SimdJsonDecodeIterator, which lazily decode a
+ * Support code for simdjson_decode_many() / SimdJsonDecodeIterator, which lazily decode a
  * string containing one or more concatenated JSON documents (e.g. NDJSON / JSON Lines), using
  * simdjson's on-demand parser::iterate_many() API to parse one document at a time.
  */

@@ -45,10 +45,10 @@ class NdjsonDecodeBench
     /**
      * @Subject()
      */
-    public function simdjsonDecodeIterate(): void
+    public function simdjsonDecodeMany(): void
     {
         $count = 0;
-        foreach (\simdjson_decode_iterate($this->ndjson) as $record) {
+        foreach (\simdjson_decode_many($this->ndjson) as $record) {
             $count++;
         }
 

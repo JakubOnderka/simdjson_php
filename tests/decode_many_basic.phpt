@@ -1,9 +1,9 @@
 --TEST--
-simdjson_decode_iterate basic NDJSON iteration
+simdjson_decode_many basic NDJSON iteration
 --FILE--
 <?php
 $json = "{\"a\":1}\n{\"b\":2}\n[1,2,3]\n\"hello\"\n42\ntrue\nfalse\nnull\n";
-foreach (simdjson_decode_iterate($json) as $index => $value) {
+foreach (simdjson_decode_many($json) as $index => $value) {
     echo $index, ': ', json_encode($value), "\n";
 }
 

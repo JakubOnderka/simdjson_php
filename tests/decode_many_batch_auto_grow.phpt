@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate auto-grows batch_size without masking real errors
+simdjson_decode_many auto-grows batch_size without masking real errors
 --DESCRIPTION--
 When a document exceeds $batch_size the batch grows and iteration resumes at the overflowing
 document. This must (1) yield every document exactly once and in order across a grow, (2) still
@@ -13,14 +13,14 @@ $small = '{"id":1}{"id":2}';
 // Oversized document in the middle of a stream: every document is yielded, in order, once the
 // batch grows to fit it.
 echo "== yields every document across a grow ==\n";
-foreach (simdjson_decode_iterate($small . "\n" . $huge . "\n" . '{"id":3}', true, 512, 4096) as $v) {
+foreach (simdjson_decode_many($small . "\n" . $huge . "\n" . '{"id":3}', true, 512, 4096) as $v) {
     echo 'id=' . $v['id'] . ' blob=' . strlen($v['blob'] ?? '') . "\n";
 }
 
 // Growing must not mask malformed input: a broken document after the oversized one still throws.
 echo "== malformed after oversized still throws ==\n";
 try {
-    foreach (simdjson_decode_iterate($small . "\n" . $huge . "\n" . '{"broken', true, 512, 4096) as $v) {
+    foreach (simdjson_decode_many($small . "\n" . $huge . "\n" . '{"broken', true, 512, 4096) as $v) {
         echo 'id=' . $v['id'] . "\n";
     }
 } catch (\RuntimeException $e) {
@@ -31,7 +31,7 @@ try {
 echo "== depth still enforced after grow ==\n";
 $deep = '{"id":5,"d":' . str_repeat('[', 30) . '1' . str_repeat(']', 30) . '}';
 try {
-    foreach (simdjson_decode_iterate($small . "\n" . $deep, true, 10, 4096) as $v) {
+    foreach (simdjson_decode_many($small . "\n" . $deep, true, 10, 4096) as $v) {
         echo 'id=' . $v['id'] . "\n";
     }
 } catch (\RuntimeException $e) {

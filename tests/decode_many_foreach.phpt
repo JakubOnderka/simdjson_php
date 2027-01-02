@@ -1,20 +1,20 @@
 --TEST--
-simdjson_decode_iterate native foreach handlers: keys, by-reference rejection, reuse and second foreach
+simdjson_decode_many native foreach handlers: keys, by-reference rejection, reuse and second foreach
 --FILE--
 <?php
 $ndjson = '{"a":1}' . "\n" . '{"a":2}' . "\n" . '{"a":3}';
 
 // foreach with keys goes through the native get_current_key/get_current_data handlers
-foreach (simdjson_decode_iterate($ndjson, true) as $index => $value) {
+foreach (simdjson_decode_many($ndjson, true) as $index => $value) {
     var_dump($index, $value);
 }
 
 // iterator_to_array and iterator_count also drive the native handlers
-var_dump(iterator_count(simdjson_decode_iterate($ndjson, true)));
-var_dump(array_map(fn($d) => $d['a'], iterator_to_array(simdjson_decode_iterate($ndjson, true))));
+var_dump(iterator_count(simdjson_decode_many($ndjson, true)));
+var_dump(array_map(fn($d) => $d['a'], iterator_to_array(simdjson_decode_many($ndjson, true))));
 
 // A second foreach must hit the native rewind handler and throw the same error
-$it = simdjson_decode_iterate($ndjson, true);
+$it = simdjson_decode_many($ndjson, true);
 foreach ($it as $v) {
     break;
 }
@@ -29,7 +29,7 @@ try {
 
 // foreach by reference is rejected, same as for plain Iterator implementations
 try {
-    foreach (simdjson_decode_iterate($ndjson) as &$v) {
+    foreach (simdjson_decode_many($ndjson) as &$v) {
     }
 } catch (\Throwable $e) {
     echo get_class($e), ': ', $e->getMessage(), "\n";
@@ -37,7 +37,7 @@ try {
 
 // break mid-stream releases the iterator; the decoded value stays alive independently
 $value = null;
-foreach (simdjson_decode_iterate('{"a":{"b":"x"}}', true) as $v) {
+foreach (simdjson_decode_many('{"a":{"b":"x"}}', true) as $v) {
     $value = $v;
     break;
 }
@@ -45,7 +45,7 @@ gc_collect_cycles();
 var_dump($value);
 
 // exceptions thrown mid-foreach propagate out of the native move_forward handler
-$it = simdjson_decode_iterate("{\"a\":1}\n{invalid}\n{\"b\":2}", true);
+$it = simdjson_decode_many("{\"a\":1}\n{invalid}\n{\"b\":2}", true);
 try {
     foreach ($it as $v) {
         var_dump($v);
@@ -58,7 +58,7 @@ var_dump($it->valid());
 
 // a truncated final document is now reported as invalid input (it used to end iteration silently)
 try {
-    foreach (simdjson_decode_iterate("{\"a\":1}\n{\"broken", true) as $v) {
+    foreach (simdjson_decode_many("{\"a\":1}\n{\"broken", true) as $v) {
         var_dump($v);
     }
     echo "no exception thrown\n";

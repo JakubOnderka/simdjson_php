@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate enforces the depth limit at exactly the same boundary as simdjson_decode
+simdjson_decode_many enforces the depth limit at exactly the same boundary as simdjson_decode
 --DESCRIPTION--
 simdjson_decode delegates the depth limit to simdjson's stage 2, which only opens a level when it
 descends into a NON-EMPTY container (empty containers add no level). The on-demand iterator path
@@ -21,7 +21,7 @@ $mismatch = 0;
 foreach ($cases as [$json, $depth]) {
     $iterate = 'OK';
     try {
-        foreach (simdjson_decode_iterate($json, false, $depth) as $value) {
+        foreach (simdjson_decode_many($json, false, $depth) as $value) {
         }
     } catch (Throwable $e) {
         $iterate = 'ERR';

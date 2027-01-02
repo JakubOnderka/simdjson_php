@@ -1,28 +1,22 @@
 --TEST--
-simdjson_decode_iterate throws an exception mid-stream, keeping previously decoded documents
+simdjson_decode_many throws an exception when the JSON is invalid
 --FILE--
 <?php
-$it = simdjson_decode_iterate("{\"a\":1}\n{invalid}\n{\"b\":2}\n");
+$it = simdjson_decode_many('{invalid}');
 
-$decoded = [];
 try {
     foreach ($it as $value) {
-        $decoded[] = $value;
+        var_dump($value);
     }
     echo "no exception thrown\n";
 } catch (\RuntimeException $e) {
     echo get_class($e), ': ', $e->getMessage(), "\n";
 }
 
-var_dump($decoded);
+// Once an error occurred, the iterator is considered finished.
+var_dump($it->valid());
 
 ?>
---EXPECTF--
+--EXPECT--
 SimdJsonDecoderException: The JSON document has an improper structure: missing or superfluous commas, braces, missing keys, etc.
-array(1) {
-  [0]=>
-  object(stdClass)#%d (1) {
-    ["a"]=>
-    int(1)
-  }
-}
+bool(false)

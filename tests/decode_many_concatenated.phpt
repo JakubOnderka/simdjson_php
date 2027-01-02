@@ -1,9 +1,9 @@
 --TEST--
-simdjson_decode_iterate documents concatenated without whitespace separators
+simdjson_decode_many documents concatenated without whitespace separators
 --FILE--
 <?php
 $json = '{"a":1}{"b":2}[1,2][3,4]';
-foreach (simdjson_decode_iterate($json, true) as $value) {
+foreach (simdjson_decode_many($json, true) as $value) {
     var_dump($value);
 }
 

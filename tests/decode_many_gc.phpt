@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate reports its current document to the garbage collector (get_gc)
+simdjson_decode_many reports its current document to the garbage collector (get_gc)
 --DESCRIPTION--
 SimdJsonDecodeIterator has no userland properties, so it must report the document it currently holds
 (intern->current) through a get_gc handler. When a decoded object references the iterator back, they
@@ -22,7 +22,7 @@ function scoped(): void
     // references the decoded object. Pointing that object back at the iterator forms a reference
     // cycle that only gc_collect_cycles() can reclaim if the object reports intern->current from
     // its get_gc handler.
-    $iterator = simdjson_decode_iterate('{"a":1}{"b":2}', false);
+    $iterator = simdjson_decode_many('{"a":1}{"b":2}', false);
     foreach ($iterator as $value) {
         $value->cycle = $iterator;
         $value->ref = new Collector();

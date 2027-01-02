@@ -1,5 +1,5 @@
 --TEST--
-simdjson_decode_iterate rejects malformed null/unknown tokens like simdjson_decode does
+simdjson_decode_many rejects malformed null/unknown tokens like simdjson_decode does
 --DESCRIPTION--
 ondemand's type() only inspects the first byte, so "nul"/"nope" were reported as null and unknown
 tokens like "xyz"/"tru"/"fals" as json_type::unknown without being validated; the iterator silently
@@ -15,7 +15,7 @@ foreach ($inputs as $json) {
     $iterate = 'OK';
     try {
         $values = [];
-        foreach (simdjson_decode_iterate($json, true) as $value) {
+        foreach (simdjson_decode_many($json, true) as $value) {
             $values[] = $value;
         }
     } catch (Throwable $e) {

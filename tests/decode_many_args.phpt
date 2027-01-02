@@ -1,13 +1,13 @@
 --TEST--
-simdjson_decode_iterate args test
+simdjson_decode_many args test
 --FILE--
 <?php
-$reflection = new \ReflectionFunction('\simdjson_decode_iterate');
+$reflection = new \ReflectionFunction('\simdjson_decode_many');
 echo $reflection;
 
 ?>
 --EXPECTF--
-Function [ <internal:simdjson> function simdjson_decode_iterate ] {
+Function [ <internal:simdjson> function simdjson_decode_many ] {
 
   - Parameters [4] {
     Parameter #0 [ <required> string $json ]

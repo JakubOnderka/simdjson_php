@@ -53,13 +53,13 @@ public:
 #endif
 };
 
-// Opaque state backing SimdJsonDecodeIterator / simdjson_decode_iterate().
+// Opaque state backing SimdJsonDecodeIterator / simdjson_decode_many().
 // Lazily parses a string containing one or more concatenated JSON documents,
 // using simdjson's ondemand parser::iterate_many() API, one document at a time.
 struct simdjson_decode_iterator_state;
 
 /**
- * Creates the state for simdjson_decode_iterate().
+ * Creates the state for simdjson_decode_many().
  *
  * On success, returns a non-NULL state (the caller must eventually free it with
  * simdjson_decode_iterator_free()) and sets *error to 0.

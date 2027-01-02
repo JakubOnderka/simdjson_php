@@ -1,16 +1,16 @@
 --TEST--
-simdjson_decode_iterate associative vs object mode
+simdjson_decode_many associative vs object mode
 --FILE--
 <?php
 $json = '{"a":{"b":[1,2,{"c":3}]}}';
 
 $value = null;
-foreach (simdjson_decode_iterate($json, true) as $value) {
+foreach (simdjson_decode_many($json, true) as $value) {
 }
 var_dump($value);
 
 $value = null;
-foreach (simdjson_decode_iterate($json, false) as $value) {
+foreach (simdjson_decode_many($json, false) as $value) {
 }
 var_dump($value);
 

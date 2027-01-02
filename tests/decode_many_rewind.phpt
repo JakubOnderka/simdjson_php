@@ -1,8 +1,8 @@
 --TEST--
-simdjson_decode_iterate is a forward-only iterator: rewind() after advancing throws
+simdjson_decode_many is a forward-only iterator: rewind() after advancing throws
 --FILE--
 <?php
-$it = simdjson_decode_iterate('1 2 3');
+$it = simdjson_decode_many('1 2 3');
 
 // Before the first rewind()/advance, the iterator is not yet valid.
 var_dump($it->valid());
