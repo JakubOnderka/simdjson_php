@@ -22,6 +22,7 @@ extern "C" {
 #include "ext/standard/info.h"
 #include "ext/spl/spl_exceptions.h"
 #include "ext/json/php_json.h" /* For php_json_serializable_ce */
+#include "zend_interfaces.h" /* For zend_ce_iterator */
 
 #include "php_simdjson.h"
 
@@ -1325,6 +1326,299 @@ static sapi_post_entry simdjson_post_entry = {
 };
 #endif
 
+/*
+ * SimdJsonDecodeIterator: a native Iterator backed by simdjson_decode_iterator_state,
+ * lazily decoding one JSON document at a time from a concatenated/NDJSON-style string.
+ */
+
+static zend_class_entry *simdjson_decode_iterator_ce;
+static zend_object_handlers simdjson_decode_iterator_handlers;
+
+struct simdjson_decode_iterator_object {
+    simdjson_decode_iterator_state *state;
+    zval current;
+    bool valid;
+    zend_object std;
+};
+
+#define Z_SIMDJSON_DECODE_ITERATOR_P(zv) ZEND_CONTAINER_OF(Z_OBJ_P(zv), simdjson_decode_iterator_object, std)
+
+static zend_object *simdjson_decode_iterator_create_object(zend_class_entry *ce) {
+    simdjson_decode_iterator_object *intern = (simdjson_decode_iterator_object *) zend_object_alloc(sizeof(simdjson_decode_iterator_object), ce);
+
+    zend_object_std_init(&intern->std, ce);
+    object_properties_init(&intern->std, ce);
+
+    intern->state = NULL;
+    intern->valid = false;
+    ZVAL_UNDEF(&intern->current);
+
+    intern->std.handlers = &simdjson_decode_iterator_handlers;
+
+    return &intern->std;
+}
+
+static void simdjson_decode_iterator_free_obj(zend_object *object) {
+    simdjson_decode_iterator_object *intern = ZEND_CONTAINER_OF(object, simdjson_decode_iterator_object, std);
+
+    simdjson_decode_iterator_free(intern->state);
+    zval_ptr_dtor(&intern->current);
+
+    zend_object_std_dtor(&intern->std);
+}
+
+// SimdJsonDecodeIterator has no userland properties, but it holds the currently-decoded document in
+// intern->current. That document can point back at the iterator (for example through an object
+// property), forming a reference cycle. Report intern->current (plus any standard properties) so
+// gc_collect_cycles() can traverse and collect such cycles instead of leaking them until shutdown.
+static HashTable *simdjson_decode_iterator_get_gc(zend_object *object, zval **table, int *n) {
+    simdjson_decode_iterator_object *intern = ZEND_CONTAINER_OF(object, simdjson_decode_iterator_object, std);
+
+    if (EXPECTED(Z_TYPE(intern->current) != IS_UNDEF)) {
+        *table = &intern->current;
+        *n = 1;
+    } else {
+        *table = NULL;
+        *n = 0;
+    }
+
+    return object->properties;
+}
+
+// Advances the iterator, updating the cached current value/validity, and throws on error.
+static void simdjson_decode_iterator_do_advance(simdjson_decode_iterator_object *intern) {
+    // Decode the next document into a temporary first: simdjson_decode_iterator_advance() only runs
+    // C code, so the stream position and the new value are fully settled before any userland code can
+    // observe them. The previous document is released *after* the new one has been published (see
+    // below) rather than before, because releasing it can run a userland __destruct handler.
+    zval next;
+    ZVAL_UNDEF(&next);
+
+    simdjson_php_error_code error;
+    bool valid = simdjson_decode_iterator_advance(intern->state, &next, &error);
+
+    // Move the previous value out of the slot before it is destroyed, then publish the new state, and
+    // only release the old value last. This ordering means intern->current never aliases a value that
+    // is being freed, and never advertises one. Releasing the value first (while the slot still pointed
+    // at it and intern->valid still held the previous true) breaks when the old document's destructor
+    // re-enters the iterator (current()/next()): the re-entrant advance() would publish a fresh value
+    // into the slot that this call then overwrote with ZVAL_UNDEF()/its own result without freeing it,
+    // leaking that document, and a re-entrant current() would observe a document mid-destruction. With
+    // the value detached first, a re-entrant call sees either the newly-published document or an
+    // invalid, empty iterator, and every value is destroyed exactly once.
+    zval previous;
+    ZVAL_COPY_VALUE(&previous, &intern->current);
+
+    if (EXPECTED(!error)) {
+        ZVAL_COPY_VALUE(&intern->current, &next);
+        intern->valid = valid;
+    } else {
+        ZVAL_UNDEF(&intern->current);
+        intern->valid = false;
+        zval_ptr_dtor(&next);
+    }
+
+    zval_ptr_dtor(&previous);
+
+    if (UNEXPECTED(error)) {
+        php_simdjson_throw_jsonexception(error);
+    }
+}
+
+// Rewind shared by the Iterator::rewind() method and the native foreach handler below:
+// only positioned on the first document of a never-advanced iterator, otherwise throws.
+static void simdjson_decode_iterator_rewind_impl(simdjson_decode_iterator_object *intern) {
+    if (UNEXPECTED(simdjson_decode_iterator_current_index(intern->state) >= 0)) {
+        zend_throw_error(NULL, "Cannot rewind a SimdJsonDecodeIterator that has already been advanced");
+        return;
+    }
+
+    simdjson_decode_iterator_do_advance(intern);
+}
+
+PHP_METHOD(SimdJsonDecodeIterator, rewind) {
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(ZEND_THIS);
+
+    simdjson_decode_iterator_rewind_impl(intern);
+    if (UNEXPECTED(EG(exception))) {
+        RETURN_THROWS();
+    }
+}
+
+PHP_METHOD(SimdJsonDecodeIterator, valid) {
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(ZEND_THIS);
+
+    RETURN_BOOL(intern->valid);
+}
+
+PHP_METHOD(SimdJsonDecodeIterator, current) {
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(ZEND_THIS);
+
+    if (intern->valid) {
+        RETURN_COPY(&intern->current);
+    }
+    RETURN_NULL();
+}
+
+PHP_METHOD(SimdJsonDecodeIterator, key) {
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(ZEND_THIS);
+
+    RETURN_LONG(simdjson_decode_iterator_current_index(intern->state));
+}
+
+PHP_METHOD(SimdJsonDecodeIterator, next) {
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(ZEND_THIS);
+
+    simdjson_decode_iterator_do_advance(intern);
+}
+
+/*
+ * Native foreach support: Zend drives these C handlers directly instead of calling the
+ * userland Iterator methods through the generic call machinery (zend_call_function).
+ * The methods remain for direct calls; both paths share the object's cached state.
+ */
+// Zend's shared iterator object handlers dispatch here for free_obj and GC. The engine
+// efree()s the iterator block itself after this returns, so only release what the
+// iterator owns.
+static void simdjson_decode_iterator_iter_dtor(zend_object_iterator *iterator) {
+    zval_ptr_dtor(&iterator->data);
+    ZVAL_UNDEF(&iterator->data);
+}
+
+// The zend_object_iterator_funcs.valid return type changed from int to zend_result in PHP 8.4;
+// match it per version, as C++ does not allow assigning a function with a different return type.
+#if PHP_VERSION_ID >= 80400
+static zend_result
+#else
+static int
+#endif
+simdjson_decode_iterator_iter_valid(zend_object_iterator *iterator) {
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(&iterator->data);
+
+    return intern->valid ? SUCCESS : FAILURE;
+}
+
+// Feeds the decoded document to foreach without copying; callers ZVAL_COPY() it and the
+// cached slot is only recycled (refcount-safe) on the next advance.
+static zval *simdjson_decode_iterator_iter_get_current_data(zend_object_iterator *iterator) {
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(&iterator->data);
+
+    return &intern->current;
+}
+
+static void simdjson_decode_iterator_iter_get_current_key(zend_object_iterator *iterator, zval *key) {
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(&iterator->data);
+
+    ZVAL_LONG(key, simdjson_decode_iterator_current_index(intern->state));
+}
+
+static void simdjson_decode_iterator_iter_move_forward(zend_object_iterator *iterator) {
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(&iterator->data);
+
+    simdjson_decode_iterator_do_advance(intern);
+}
+
+static void simdjson_decode_iterator_iter_rewind(zend_object_iterator *iterator) {
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(&iterator->data);
+
+    simdjson_decode_iterator_rewind_impl(intern);
+}
+
+// The data reference must be reported: a userland wrapper (an IteratorIterator, or a
+// suspended generator's foreach slot) holds this iterator and can take part in a
+// collectable cycle through a decoded document that points back at the wrapper.
+static HashTable *simdjson_decode_iterator_iter_get_gc(zend_object_iterator *iterator, zval **table, int *n) {
+    *table = &iterator->data;
+    *n = 1;
+    return NULL;
+}
+
+static const zend_object_iterator_funcs simdjson_decode_iterator_iterator_funcs = {
+    simdjson_decode_iterator_iter_dtor,
+    simdjson_decode_iterator_iter_valid,
+    simdjson_decode_iterator_iter_get_current_data,
+    simdjson_decode_iterator_iter_get_current_key,
+    simdjson_decode_iterator_iter_move_forward,
+    simdjson_decode_iterator_iter_rewind,
+    NULL, // invalidate_current
+    simdjson_decode_iterator_iter_get_gc,
+};
+
+static zend_object_iterator *simdjson_decode_iterator_get_iterator(zend_class_entry *ce, zval *object, int by_ref) {
+    if (UNEXPECTED(by_ref)) {
+        zend_throw_error(NULL, "An iterator cannot be used with foreach by reference");
+        return NULL;
+    }
+
+    // The iterator object belongs to Zend's internal iterator wrapper class (no properties),
+    // so a plain zeroed block is exactly what zend_object_alloc() would hand out and what the
+    // engine efree()s on release. zend_iterator_init() must run last: it installs the ce and
+    // the std handlers that zend_iterator_unwrap() matches for, so nothing may touch std after.
+    zend_object_iterator *iterator = (zend_object_iterator *) ecalloc(1, sizeof(zend_object_iterator));
+
+    ZVAL_COPY(&iterator->data, object);
+    iterator->funcs = &simdjson_decode_iterator_iterator_funcs;
+
+    zend_iterator_init(iterator);
+
+    return iterator;
+}
+
+PHP_FUNCTION(simdjson_decode_many) {
+    zend_string *json = NULL;
+    zend_bool associative = 0;
+    zend_long depth = SIMDJSON_PARSE_DEFAULT_DEPTH;
+    zend_long batch_size = 0;
+
+    ZEND_PARSE_PARAMETERS_START(1, 4)
+        Z_PARAM_STR(json)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(associative)
+        Z_PARAM_LONG(depth)
+        Z_PARAM_LONG(batch_size)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!simdjson_validate_depth(depth, 3)) {
+        RETURN_THROWS();
+    }
+
+    if (UNEXPECTED(batch_size < 0)) {
+        zend_argument_value_error(4, "must be greater than or equal to 0");
+        RETURN_THROWS();
+    }
+
+    simdjson_php_error_code error;
+    simdjson_decode_iterator_state *state = simdjson_decode_iterator_create(json, associative, depth, batch_size, &error);
+    if (UNEXPECTED(state == NULL)) {
+        php_simdjson_throw_jsonexception(error);
+        RETURN_THROWS();
+    }
+
+    object_init_ex(return_value, simdjson_decode_iterator_ce);
+    simdjson_decode_iterator_object *intern = Z_SIMDJSON_DECODE_ITERATOR_P(return_value);
+    intern->state = state;
+}
+
 /** {{{ PHP_MINIT_FUNCTION
 */
 PHP_MINIT_FUNCTION (simdjson) {
@@ -1349,6 +1643,14 @@ PHP_MINIT_FUNCTION (simdjson) {
 	simdjson_encoder_exception_ce = register_class_SimdJsonEncoderException(simdjson_exception_ce);
 
 	simdjson_base64_encode_ce = register_class_SimdJsonBase64Encode(php_json_serializable_ce);
+
+    simdjson_decode_iterator_ce = register_class_SimdJsonDecodeIterator(zend_ce_iterator);
+    simdjson_decode_iterator_ce->create_object = simdjson_decode_iterator_create_object;
+    simdjson_decode_iterator_ce->get_iterator = simdjson_decode_iterator_get_iterator;
+    memcpy(&simdjson_decode_iterator_handlers, &std_object_handlers, sizeof(zend_object_handlers));
+    simdjson_decode_iterator_handlers.offset = offsetof(simdjson_decode_iterator_object, std);
+    simdjson_decode_iterator_handlers.free_obj = simdjson_decode_iterator_free_obj;
+    simdjson_decode_iterator_handlers.get_gc = simdjson_decode_iterator_get_gc;
 
     register_simdjson_symbols(0);
 
