@@ -1424,6 +1424,13 @@ static simdjson_php_error_code simdjson_decode_iterator_grow(simdjson_decode_ite
     if (new_batch > fit) {
         new_batch = fit;
     }
+    // The parser rejects any capacity above its maximum (SIMDJSON_MAXSIZE_BYTES), so an
+    // uncapped request would surface CAPACITY for a stream whose overflowing document does
+    // fit that maximum. Capping keeps progress possible; termination is untouched because
+    // the check below still fails once a batch at the maximum has itself overflowed.
+    if (new_batch > simdjson::SIMDJSON_MAXSIZE_BYTES) {
+        new_batch = simdjson::SIMDJSON_MAXSIZE_BYTES;
+    }
     if (new_batch <= state->batch_size) {
         // already sized to the whole tail and still overflowing: cannot grow further
         return simdjson::CAPACITY;
