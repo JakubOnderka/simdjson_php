@@ -698,6 +698,13 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
 
     ZEND_ASSERT(Z_TYPE_P(val) == IS_OBJECT);
     zend_object *obj = Z_OBJ_P(val);
+#if PHP_VERSION_ID >= 80400
+    /* Holds a hooked property's return value and lives entirely inside the
+     * IS_PTR branch below, so plain properties never touch it: keeping
+     * zval_ptr_dtor() out of the shared loop tail removes an out-of-line
+     * call per property. */
+    zval tmp;
+#endif
     myht = zend_get_properties_for(val, ZEND_PROP_PURPOSE_JSON);
 
 #if PHP_VERSION_ID >= 80400
@@ -729,9 +736,6 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
     zend_ulong index;
 
     ZEND_HASH_FOREACH_KEY_VAL_IND(myht, index, key, data) {
-        zval tmp;
-        ZVAL_UNDEF(&tmp);
-
         if (key) {
             if (ZSTR_VAL(key)[0] == '\0' && ZSTR_LEN(key) > 0) {
                 /* Skip protected and private members. */
@@ -745,14 +749,36 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
                 if ((prop_info->flags & ZEND_ACC_VIRTUAL) && !prop_info->hooks[ZEND_PROPERTY_HOOK_GET]) {
                     continue;
                 }
-                zval *value = zend_read_property_ex(prop_info->ce, Z_OBJ_P(val), prop_info->name, /* silent */ true, &tmp);
+                ZVAL_UNDEF(&tmp);
+                data = zend_read_property_ex(prop_info->ce, Z_OBJ_P(val), prop_info->name, /* silent */ true, &tmp);
                 if (EG(exception)) {
                     SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
                     simdjson_release_properties(myht);
                     zval_ptr_dtor(&tmp);
                     return FAILURE;
                 }
-                data = value;
+                /* Encode and release tmp here (a no-op when the read left it
+                 * undef, e.g. a backed property read through its slot); cleanup
+                 * order matches the shared tail. */
+                simdjson_pretty_print_nl_ident(buf, encoder);
+                if (simdjson_escape_string(buf, key, encoder) == FAILURE) {
+                    SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
+                    simdjson_release_properties(myht);
+                    zval_ptr_dtor(&tmp);
+                    return FAILURE;
+                }
+                simdjson_pretty_print_colon(buf, encoder);
+                zend_result ret = simdjson_encode_zval(buf, data, encoder);
+                if (UNEXPECTED(ret == FAILURE)) {
+                    SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
+                    simdjson_release_properties(myht);
+                    zval_ptr_dtor(&tmp);
+                    return FAILURE;
+                }
+                zval_ptr_dtor(&tmp);
+                simdjson_smart_str_appendc(buf, ',');
+                remove_comma = true;
+                continue;
             }
 #endif
 
@@ -761,7 +787,6 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
             if (simdjson_escape_string(buf, key, encoder) == FAILURE) {
                 SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
                 simdjson_release_properties(myht);
-                zval_ptr_dtor(&tmp);
                 return FAILURE;
             }
         } else {
@@ -774,10 +799,8 @@ static zend_result simdjson_encode_object(smart_str *buf, zval *val, simdjson_en
         if (simdjson_encode_zval(buf, data, encoder) == FAILURE) {
             SIMDJSON_HASH_UNPROTECT_RECURSION(recursion_rc);
             simdjson_release_properties(myht);
-            zval_ptr_dtor(&tmp);
             return FAILURE;
         }
-        zval_ptr_dtor(&tmp);
         simdjson_smart_str_appendc(buf, ',');
         remove_comma = true;
     } ZEND_HASH_FOREACH_END();
