@@ -1232,9 +1232,9 @@ simdjson_decode_iterator_create(const zend_string *json, bool associative, size_
     *error = simdjson::SUCCESS;
 
     if (batch_size == 0) {
-        // Same default simdjson itself uses for parser::iterate_many(). Note that batch_size
-        // must be strictly larger than the largest individual document in the input; documents
-        // bigger than this default require the caller to pass an explicit, larger $batch_size.
+        // Same default simdjson itself uses for parser::iterate_many(). It is only a starting size: a
+        // document that does not fit it grows the batch (see simdjson_decode_iterator_grow), so a
+        // caller raises $batch_size to tune throughput, never to make a large document decodable.
         batch_size = simdjson::ondemand::DEFAULT_BATCH_SIZE;
     }
 
@@ -1336,19 +1336,32 @@ zend_long simdjson_decode_iterator_current_index(const simdjson_decode_iterator_
     return state ? state->index : -1;
 }
 
+// Length of a leading UTF-8 BOM, exactly as iterate_many() detects and skips one. Every offset the
+// resulting stream reports is relative to the view *after* that BOM, so turning one back into an
+// offset into the full input has to add this length back.
+static size_t simdjson_leading_bom_len(const char *data, size_t len) {
+    return (len >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0) ? 3 : 0;
+}
+
 // Grows the batch and resumes iteration when a document does not fit the current batch (simdjson
-// surfaces this as CAPACITY). Returns true when a new, larger stream is ready (its first document is
-// the one that overflowed), false when growth cannot make progress and the caller must report the
-// error. The batch that failed to load begins at size_in_bytes() - truncated_bytes() within the
-// current view; simdjson places batch boundaries only on document boundaries, so resuming the view
-// there re-parses nothing the caller has already received. The batch is doubled on each call (bounded
-// by the remaining input plus padding, which is always large enough to hold the whole tail), so this
-// terminates in O(log document_size) steps.
-static bool simdjson_decode_iterator_grow(simdjson_decode_iterator_state *state) {
+// surfaces this as CAPACITY). Returns simdjson::SUCCESS when a new, larger stream is ready (its first
+// document is the one that overflowed), simdjson::CAPACITY when growth cannot make progress and the
+// caller should report the overflow, or the allocation/stream error that actually stopped growth: an
+// out-of-memory here must not be reported to the caller as an oversized document. The batch that
+// failed to load begins at size_in_bytes() - truncated_bytes() within the current view; simdjson
+// places batch boundaries only on document boundaries, so resuming the view there re-parses nothing
+// the caller has already received. The batch is doubled on each call (bounded by the remaining input
+// plus padding, which is always large enough to hold the whole tail), so this terminates in
+// O(log document_size) steps.
+static simdjson_php_error_code simdjson_decode_iterator_grow(simdjson_decode_iterator_state *state) {
+    // The BOM length is recomputed from the view this stream was opened on rather than remembered, so
+    // it cannot disagree with it; it is non-zero only when the input started with a BOM, since a
+    // resumed view begins on a document boundary.
+    size_t bom_len = simdjson_leading_bom_len(state->input_data + state->view_offset, state->input_len - state->view_offset);
     size_t resume_in_view = state->stream.size_in_bytes() - state->stream.truncated_bytes();
-    size_t resume = state->view_offset + resume_in_view;
+    size_t resume = state->view_offset + bom_len + resume_in_view;
     if (resume >= state->input_len) {
-        return false;
+        return simdjson::CAPACITY;
     }
     size_t remaining = state->input_len - resume;
 
@@ -1361,25 +1374,27 @@ static bool simdjson_decode_iterator_grow(simdjson_decode_iterator_state *state)
         new_batch = fit;
     }
     if (new_batch <= state->batch_size) {
-        return false; // already sized to the whole tail and still overflowing: cannot grow further
+        // already sized to the whole tail and still overflowing: cannot grow further
+        return simdjson::CAPACITY;
     }
 
     size_t max_depth = state->depth < simdjson::SIMDJSON_MAX_DEPTH ? state->depth + 1 : state->depth;
-    if (UNEXPECTED(state->parser->ondemand_parser.allocate(new_batch, max_depth))) {
-        return false;
+    auto alloc_error = state->parser->ondemand_parser.allocate(new_batch, max_depth);
+    if (UNEXPECTED(alloc_error)) {
+        return (simdjson_php_error_code) alloc_error;
     }
     auto stream_result = state->parser->ondemand_parser.iterate_many(
         simdjson::padded_string_view(state->input_data + resume, remaining, remaining + simdjson::SIMDJSON_PADDING),
         new_batch);
     if (UNEXPECTED(stream_result.error())) {
-        return false;
+        return (simdjson_php_error_code) stream_result.error();
     }
     // Replacing the stream stops any (threaded) stage-1 worker via move-assignment before the old
     // iterator is repositioned; the input buffer itself is never freed here, only re-windowed.
     state->stream = std::move(stream_result.value_unsafe());
     state->view_offset = resume;
     state->batch_size = new_batch;
-    return true;
+    return simdjson::SUCCESS;
 }
 
 bool simdjson_decode_iterator_advance(simdjson_decode_iterator_state *state, zval *return_value, simdjson_php_error_code *error) {
@@ -1427,10 +1442,13 @@ bool simdjson_decode_iterator_advance(simdjson_decode_iterator_state *state, zva
             break; // positioned on a valid document
         }
 
-        // CAPACITY: grow the batch and resume from the overflowing document.
-        if (UNEXPECTED(!simdjson_decode_iterator_grow(state))) {
+        // CAPACITY: grow the batch and resume from the overflowing document. Whatever stopped the
+        // growth is reported, so a failed re-allocation surfaces as an out-of-memory instead of being
+        // mistaken for a document that is merely too large for the batch.
+        simdjson_php_error_code grow_error = simdjson_decode_iterator_grow(state);
+        if (UNEXPECTED(grow_error != simdjson::SUCCESS)) {
             state->finished = true;
-            *error = simdjson::CAPACITY;
+            *error = grow_error;
             return false;
         }
         position_at_begin = true;
