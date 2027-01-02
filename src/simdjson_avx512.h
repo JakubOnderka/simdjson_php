@@ -37,6 +37,16 @@ struct simdjson_avx512 {
     SIMDJSON_TARGET_AVX512 inline uint64_t escape_index(uint64_t mask) {
         return __builtin_ctzll(mask);
     }
+
+    SIMDJSON_TARGET_AVX512 inline uint64_t escape_count(uint64_t mask) {
+        return __builtin_popcountll(mask);
+    }
+
+    SIMDJSON_TARGET_AVX512 inline uint64_t escape_index_after(uint64_t mask, uint64_t from) {
+        if (from >= 64) return 64;
+        mask >>= from;
+        return mask ? from + __builtin_ctzll(mask) : 64;
+    }
 };
 
 #endif //SIMDJSON_VECTOR8_TARGET_AVX512_H
