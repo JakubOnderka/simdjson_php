@@ -10,7 +10,8 @@ if (PHP_SIMDJSON == "yes") {
     'yes',
     '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 /std:c++latest');
   ADD_SOURCES(configure_module_dirname + '/src', 'simdjson.cpp simdjson_bindings.cpp', 'simdjson');
-  ADD_FLAG('CFLAGS_SIMDJSON', '/I' + configure_module_dirname);
+  // Defined for every source file so the amalgamation matches, see the note in config.m4.
+  ADD_FLAG('CFLAGS_SIMDJSON', '/I' + configure_module_dirname + ' /DSIMDJSON_EXCEPTIONS=0 /DSIMDJSON_DEVELOPMENT_CHECKS=0');
   PHP_INSTALL_HEADERS('ext/simdjson', 'php_simdjson.h src/simdjson_bindings_defs.h');
 }
 // vim:ft=javascript
