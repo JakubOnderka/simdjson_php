@@ -84,16 +84,34 @@ static inline simdjson::simdjson_result<simdjson::dom::element>
 get_key_with_optional_prefix(simdjson::dom::element &doc, std::string_view json_pointer) {
     /* https://www.rfc-editor.org/rfc/rfc6901.html */
     /* TODO: Deprecate in a subsequent minor release and remove in a major release to comply with the standard. */
-    auto std_pointer = ((!json_pointer.empty() && json_pointer[0] != '/') ? "/" : "") + std::string(json_pointer.begin(), json_pointer.end());
-    return doc.at_pointer(std_pointer);
+    // A conforming pointer already begins with '/', so it needs nothing and at_pointer() takes it as
+    // a view: the documented spelling then copies nothing. Only the tolerated form that omits the
+    // slash has to be rebuilt to prepend it, and it is built in one step into a buffer sized for the
+    // result. The pointer only has to outlive the call, which resolves it before returning.
+    if (UNEXPECTED(!json_pointer.empty() && json_pointer[0] != '/')) {
+        std::string std_pointer;
+        std_pointer.reserve(json_pointer.size() + 1);
+        std_pointer.push_back('/');
+        std_pointer.append(json_pointer.data(), json_pointer.size());
+        return doc.at_pointer(std_pointer);
+    }
+    return doc.at_pointer(json_pointer);
 }
 
 static inline simdjson::simdjson_result<simdjson::ondemand::value>
 get_key_with_optional_prefix_ondemand(simdjson::ondemand::document &doc, std::string_view json_pointer) {
     /* https://www.rfc-editor.org/rfc/rfc6901.html */
     /* TODO: Deprecate in a subsequent minor release and remove in a major release to comply with the standard. */
-    auto std_pointer = ((!json_pointer.empty() && json_pointer[0] != '/') ? "/" : "") + std::string(json_pointer.begin(), json_pointer.end());
-    return doc.at_pointer(std_pointer);
+    // See get_key_with_optional_prefix: the '/'-prefixed pointer is passed through untouched and only
+    // the pointer omitting it is copied.
+    if (UNEXPECTED(!json_pointer.empty() && json_pointer[0] != '/')) {
+        std::string std_pointer;
+        std_pointer.reserve(json_pointer.size() + 1);
+        std_pointer.push_back('/');
+        std_pointer.append(json_pointer.data(), json_pointer.size());
+        return doc.at_pointer(std_pointer);
+    }
+    return doc.at_pointer(json_pointer);
 }
 
 // Initialize stdClass object and return pointer to properties HashTable
