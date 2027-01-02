@@ -7,8 +7,9 @@ are iterated. Tables created empty start at 8 buckets, so an object with 9 or mo
 exercises the growth path, and each branch of the insertion code has to behave the same as the
 generic update it replaced: numeric keys become indexes in arrays but stay string keys in objects,
 one-byte keys use interned strings, a duplicate field keeps the last value and adds nothing, and a
-key longer than the deduplication limit is not cached. Results are compared against json_decode()
-for both object and associative decoding.
+key longer than the deduplication limit is not cached. The pre-sized simdjson_decode() path uses
+the same manual insertion code, so the document goes through it as well. Results are compared
+against json_decode() for both object and associative decoding.
 --FILE--
 <?php
 $long = str_repeat('L', 70); // longer than the key deduplication limit
@@ -36,6 +37,12 @@ foreach ([false, true] as $associative) {
         echo "decoded:   ", render($decoded), "\n";
         echo "expected:  ", render($expected), "\n";
     }
+
+    // the pre-sized path of simdjson_decode inserts the same interned keys manually too
+    $decoded = simdjson_decode($json, $associative);
+    printf("static %s: equal_to_json_decode=%s export_matches=%s\n",
+        $associative ? 'associative' : 'object',
+        $decoded == $expected ? 'yes' : 'no', render($decoded) === render($expected) ? 'yes' : 'no');
 }
 
 // field order in objects must match the document, growth included
@@ -54,11 +61,25 @@ foreach ([false, true] as $assoc) {
         printf("mixed-numeric assoc=%d: %s\n", $assoc, $doc == $expected ? 'ok' : 'MISMATCH');
     }
 }
+
+// numeric keys that fit the initial buckets stay in the mixed table; a one-byte string key
+// arriving between them must still be found and replaced on a duplicate
+$json4 = '{"1":"a","2":"b","x":"c","x":"d","1":"e"}';
+foreach ([false, true] as $assoc) {
+    $expected = json_decode($json4, $assoc);
+    foreach (simdjson_decode_many($json4, $assoc) as $doc) {
+        printf("in-grid-numeric assoc=%d: %s\n", $assoc, $doc == $expected ? 'ok' : 'MISMATCH');
+    }
+}
 ?>
 --EXPECT--
 object: docs=1 equal_to_json_decode=yes export_matches=yes
+static object: equal_to_json_decode=yes export_matches=yes
 associative: docs=1 equal_to_json_decode=yes export_matches=yes
+static associative: equal_to_json_decode=yes export_matches=yes
 f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11
 int(11)
 mixed-numeric assoc=0: ok
 mixed-numeric assoc=1: ok
+in-grid-numeric assoc=0: ok
+in-grid-numeric assoc=1: ok

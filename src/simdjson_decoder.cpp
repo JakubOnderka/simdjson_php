@@ -489,6 +489,41 @@ static zend_always_inline void simdjson_hash_str_add_or_update_dynamic(HashTable
 }
 #endif // PHP_VERSION_ID >= 80200
 
+/*
+ * Update-or-add of an interned key (one byte or empty) into a mixed table, replacing a
+ * zend_hash_update() call. Not reusing simdjson_hash_str_find_bucket(): it matches bytes,
+ * while the caller's interned zend_string lets pointer equality decide the key. grow
+ * matches the dynamic linker's capacity handling; static paths pre-size the table.
+ */
+static zend_always_inline void simdjson_add_key_interned(HashTable *ht, zend_string *key, zval *pData, bool grow) {
+    zend_ulong h = zend_string_hash_val(key);
+    Bucket *arData = ht->arData;
+    uint32_t idx = HT_HASH_EX(arData, h | ht->nTableMask);
+    while (idx != HT_INVALID_IDX) {
+        Bucket *p = HT_HASH_TO_BUCKET_EX(arData, idx);
+        if (p->h == h && p->key != NULL && zend_string_equals(p->key, key)) {
+            zval *data = &p->val;
+            zval_ptr_dtor(data);
+            ZVAL_COPY_VALUE(data, pData);
+            return;
+        }
+        idx = Z_NEXT(p->val);
+    }
+    if (grow && (UNEXPECTED(ht->nNumUsed >= ht->nTableSize) || UNEXPECTED(HT_FLAGS(ht) & HASH_FLAG_UNINITIALIZED))) {
+        zend_hash_extend(ht, ht->nTableSize > 0 ? ht->nTableSize * 2 : 8, false);
+    }
+    ZEND_ASSERT(!(HT_FLAGS(ht) & HASH_FLAG_PACKED));
+    idx = ht->nNumUsed++;
+    ht->nNumOfElements++;
+    Bucket *p = ht->arData + idx;
+    p->key = key;
+    p->h = h;
+    ZVAL_COPY_VALUE(&p->val, pData);
+    uint32_t nIndex = h | ht->nTableMask;
+    Z_NEXT(p->val) = HT_HASH(ht, nIndex);
+    HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(idx);
+}
+
 static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const char *buf, size_t len, zval *value, simdjson_php_parser *parser) {
 #if PHP_VERSION_ID >= 80200
     zend_ulong idx;
@@ -498,7 +533,7 @@ static zend_always_inline void simdjson_add_key_to_symtable(HashTable *ht, const
     } else if (UNEXPECTED(len <= 1)) {
         // Use interned string
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)buf[0]) : ZSTR_EMPTY_ALLOC();
-        zend_hash_update(ht, key, value);
+        simdjson_add_key_interned(ht, key, value, false);
     } else {
         simdjson_hash_str_add_or_update(ht, buf, len, value, parser);
     }
@@ -529,7 +564,7 @@ static zend_always_inline void simdjson_add_key_to_object(HashTable *ht, const c
     if (UNEXPECTED(len <= 1)) {
         // Use interned string
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)str[0]) : ZSTR_EMPTY_ALLOC();
-        zend_hash_update(ht, key, value);
+        simdjson_add_key_interned(ht, key, value, false);
     } else {
         simdjson_hash_str_add_or_update(ht, str, len, value, parser);
     }
@@ -557,7 +592,7 @@ static zend_always_inline void simdjson_add_key_to_symtable_dynamic(HashTable *h
         zend_hash_index_update(ht, idx, value);
     } else if (UNEXPECTED(len <= 1)) {
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)buf[0]) : ZSTR_EMPTY_ALLOC();
-        zend_hash_update(ht, key, value);
+        simdjson_add_key_interned(ht, key, value, true);
     } else {
         simdjson_hash_str_add_or_update_dynamic(ht, buf, len, value, parser);
     }
@@ -570,7 +605,7 @@ static zend_always_inline void simdjson_add_key_to_object_dynamic(HashTable *ht,
 #if PHP_VERSION_ID >= 80200
     if (UNEXPECTED(len <= 1)) {
         zend_string *key = len == 1 ? ZSTR_CHAR((unsigned char)str[0]) : ZSTR_EMPTY_ALLOC();
-        zend_hash_update(ht, key, value);
+        simdjson_add_key_interned(ht, key, value, true);
     } else {
         simdjson_hash_str_add_or_update_dynamic(ht, str, len, value, parser);
     }
