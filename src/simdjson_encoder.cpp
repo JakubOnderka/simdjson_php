@@ -147,12 +147,62 @@ static zend_always_inline void simdjson_escape_long_string(smart_str *buf, const
 	output = simdjson_smart_str_alloc(buf, len + 2);
     *output++ = '"';
 
+    unsigned batch_misses = 0;
+
     // Iterate input string in chunks
 	while (s < start + vlen) {
+        uint64_t needs_escaping;
+        // Check four chunks together: copy them ahead unconditionally and combine
+        // their escape bits into a single vector-to-GPR extraction and branch, which
+        // amortizes the extraction latency that dominates the clean loop.
+        if (batch_misses == 0 && EXPECTED(s + sizeof(chunk) * 4 <= start + vlen)) {
+            SIDMJSON_ZSTR_ALLOC(sizeof(chunk) * 8);
+            T c0, c1, c2, c3;
+            c0.load((const uint8_t *) s);
+            c1.load((const uint8_t *) s + sizeof(chunk));
+            c2.load((const uint8_t *) s + sizeof(chunk) * 2);
+            c3.load((const uint8_t *) s + sizeof(chunk) * 3);
+            c0.store((uint8_t *) output);
+            c1.store((uint8_t *) output + sizeof(chunk));
+            c2.store((uint8_t *) output + sizeof(chunk) * 2);
+            c3.store((uint8_t *) output + sizeof(chunk) * 3);
+            if (EXPECTED(!T::any_escaping(c0, c1, c2, c3))) {
+                output += sizeof(chunk) * 4;
+                s += sizeof(chunk) * 4;
+                continue;
+            }
+            // Batch contains escapes: locate the first offending chunk (rare path,
+            // four extra extractions). Clean chunks in front were copied correctly
+            // by the speculative stores, so consume them and resume from the dirty
+            // chunk without reprocessing.
+            uint64_t m0 = c0.needs_escaping();
+            uint64_t m1 = m0 ? 0 : c1.needs_escaping();
+            uint64_t m2 = (m0 | m1) ? 0 : c2.needs_escaping();
+            size_t idx = (m0 | m1 | m2) ? (m0 ? 0 : (m1 ? 1 : 2)) : 3;
+            needs_escaping = idx == 0 ? m0 : (idx == 1 ? m1 : (idx == 2 ? m2 : c3.needs_escaping()));
+            switch (idx) {
+                case 0: chunk = c0; break;
+                case 1: chunk = c1; break;
+                case 2: chunk = c2; break;
+                default: chunk = c3; break;
+            }
+            s += sizeof(chunk) * idx;
+            output += sizeof(chunk) * idx;
+            // Escalate the cooldown so strings with dense or batch-aligned escapes
+            // retry batching at exponentially larger strides instead of paying the
+            // failed-attempt cost at a fixed rate
+            batch_misses = batch_misses < 8192 ? (batch_misses ? batch_misses * 2 : 2048) : 512;
+            goto process_chunk;
+        } else if (batch_misses > 0) {
+            batch_misses--;
+        }
+
 		// Load chars to vector
 		chunk.load((const uint8_t *) s);
 		// Check chunk if contains char that needs to be escaped
-        auto needs_escaping = chunk.needs_escaping();
+        needs_escaping = chunk.needs_escaping();
+
+process_chunk:
 		if (EXPECTED(!needs_escaping)) {
             // If no escape char found, store chunk in output buffer and move buffer pointer
             ZEND_ASSERT(output + sizeof(chunk) <= ZSTR_VAL(buf->s) + buf->a);
