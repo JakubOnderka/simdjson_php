@@ -29,15 +29,24 @@ if test "$PHP_SIMDJSON" != "no"; then
                         [CXXFLAGS="$CXXFLAGS -fvisibility=hidden"])
 
   AC_DEFINE(HAVE_SIMDJSON, 1, [whether simdjson is enabled])
-  dnl Disable exceptions because PHP is written in C and loads this C++ module, handle errors manually.
-  dnl Disable development checks of C simdjson library in php debug builds (can manually override)
+
+  dnl Define the simdjson configuration for every source file, the amalgamation included: mixing
+  dnl compilation modes of its classes across translation units is undefined behaviour. Exceptions
+  dnl are off because PHP is C and handles errors manually; enable development checks explicitly
+  dnl with CXXFLAGS="-DSIMDJSON_DEVELOPMENT_CHECKS=1" ./configure.
+  simdjson_cxxflags="-std=c++17 -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 -DSIMDJSON_EXCEPTIONS=0"
+  case " $CXXFLAGS " in
+    *SIMDJSON_DEVELOPMENT_CHECKS=*) ;;
+    *) simdjson_cxxflags="$simdjson_cxxflags -DSIMDJSON_DEVELOPMENT_CHECKS=0" ;;
+  esac
+
   PHP_NEW_EXTENSION(simdjson, [
       php_simdjson.cpp                    \
       src/simdjson_decoder.cpp            \
       src/simdjson_encoder.cpp            \
       src/simdutf.cpp                     \
       src/simdjson.cpp],
-    $ext_shared,, "-std=c++17 -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1", cxx)
+    $ext_shared,, "$simdjson_cxxflags", cxx)
 
   PHP_INSTALL_HEADERS([ext/simdjson], [php_simdjson.h src/simdjson_decoder_defs.h])
   PHP_ADD_MAKEFILE_FRAGMENT

@@ -53,7 +53,7 @@ jobs:
         run: |
           export PATH="/usr/lib/ccache:$PATH"
           phpize
-          ./configure
+          CXXFLAGS="-g -O2 -DSIMDJSON_DEVELOPMENT_CHECKS=1" ./configure
           make -j$(nproc)
 
       - name: Show ccache statistics
